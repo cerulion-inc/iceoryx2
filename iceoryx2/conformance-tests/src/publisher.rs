@@ -990,4 +990,270 @@ pub mod publisher {
 
         Ok(())
     }
+
+    #[conformance_test]
+    pub fn number_of_connected_subscribers_is_zero_without_subscriber<Sut: Service>()
+    -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let test = Test::<Sut>::new();
+        let service_name = generate_service_name();
+        let node = test.create_node();
+        let service = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .create()?;
+
+        let sut = service.publisher_builder().create()?;
+
+        assert_that!(sut.number_of_connected_subscribers()?, eq 0);
+
+        Ok(())
+    }
+
+    #[conformance_test]
+    pub fn number_of_connected_subscribers_counts_subscriber_created_after_publisher_before_first_send<
+        Sut: Service,
+    >() -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let test = Test::<Sut>::new();
+        let service_name = generate_service_name();
+        let node = test.create_node();
+        let service = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .create()?;
+
+        let sut = service.publisher_builder().create()?;
+        let subscriber = service.subscriber_builder().create()?;
+
+        assert_that!(sut.number_of_connected_subscribers()?, eq 1);
+        assert_that!(sut.send_copy(4711)?, eq 1);
+        let sample = subscriber.receive()?;
+        assert_that!(sample, is_some);
+        assert_that!(*sample.unwrap(), eq 4711);
+
+        Ok(())
+    }
+
+    #[conformance_test]
+    pub fn number_of_connected_subscribers_drops_to_zero_when_subscriber_is_dropped<
+        Sut: Service,
+    >() -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let test = Test::<Sut>::new();
+        let service_name = generate_service_name();
+        let node = test.create_node();
+        let service = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .create()?;
+
+        let sut = service.publisher_builder().create()?;
+        let subscriber = service.subscriber_builder().create()?;
+        assert_that!(sut.number_of_connected_subscribers()?, eq 1);
+
+        drop(subscriber);
+
+        assert_that!(sut.number_of_connected_subscribers()?, eq 0);
+        assert_that!(sut.send_copy(4711)?, eq 0);
+
+        Ok(())
+    }
+
+    #[conformance_test]
+    pub fn number_of_connected_subscribers_does_not_add_up_over_publishers<Sut: Service>()
+    -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let test = Test::<Sut>::new();
+        let service_name = generate_service_name();
+        let node = test.create_node();
+        let service = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .max_publishers(2)
+            .max_subscribers(2)
+            .create()?;
+
+        let sut_1 = service.publisher_builder().create()?;
+        let sut_2 = service.publisher_builder().create()?;
+        let _subscriber_1 = service.subscriber_builder().create()?;
+
+        assert_that!(sut_1.number_of_connected_subscribers()?, eq 1);
+
+        let _subscriber_2 = service.subscriber_builder().create()?;
+
+        assert_that!(service.dynamic_config().number_of_subscribers(), eq 2);
+        assert_that!(sut_1.number_of_connected_subscribers()?, eq 2);
+        assert_that!(sut_2.number_of_connected_subscribers()?, eq 2);
+
+        drop(sut_2);
+
+        assert_that!(sut_1.number_of_connected_subscribers()?, eq 2);
+
+        Ok(())
+    }
+
+    #[conformance_test]
+    pub fn number_of_connected_subscribers_delivers_history_to_new_subscriber<Sut: Service>()
+    -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        let test = Test::<Sut>::new();
+        let service_name = generate_service_name();
+        let node = test.create_node();
+        let service = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .history_size(2)
+            .subscriber_max_buffer_size(4)
+            .create()?;
+
+        let sut = service.publisher_builder().create()?;
+        assert_that!(sut.send_copy(7)?, eq 0);
+        assert_that!(sut.send_copy(8)?, eq 0);
+        assert_that!(sut.send_copy(9)?, eq 0);
+
+        let subscriber = service.subscriber_builder().create()?;
+        assert_that!(subscriber.receive()?, is_none);
+
+        assert_that!(sut.number_of_connected_subscribers()?, eq 1);
+
+        let sample = subscriber.receive()?;
+        assert_that!(sample, is_some);
+        assert_that!(*sample.unwrap(), eq 8);
+        let sample = subscriber.receive()?;
+        assert_that!(sample, is_some);
+        assert_that!(*sample.unwrap(), eq 9);
+        assert_that!(subscriber.receive()?, is_none);
+
+        Ok(())
+    }
+}
+
+/// Conformance tests that need a [`Publisher`](iceoryx2::port::publisher::Publisher) shared
+/// between threads. They are instantiated for the thread-safe services only.
+#[conformance_tests]
+pub mod publisher_threadsafe {
+    use core::time::Duration;
+    use iceoryx2::service::Service;
+    use iceoryx2_bb_concurrency::atomic::{AtomicBool, AtomicU64, Ordering};
+    use iceoryx2_bb_posix::clock::nanosleep;
+    use iceoryx2_bb_posix::thread::thread_scope;
+    use iceoryx2_bb_testing::assert_that;
+    use iceoryx2_bb_testing_macros::conformance_test;
+    use iceoryx2_testing::*;
+
+    /// Cannot show the window of the subscriber count deterministically: a subscriber claims its
+    /// slot in the service and only then raises the change counter that the publisher compares.
+    /// Both steps are done when `create()` returns, so only a subscriber that is created while
+    /// another thread reads the count can fall in between. This test lets a waiter thread poll
+    /// the count of a shared publisher while the subscriber is created and a second thread sends
+    /// on the same publisher. It repeats that with a fresh publisher every round.
+    #[conformance_test]
+    pub fn waiting_for_connected_subscriber_and_sending_on_same_publisher_loses_no_sample<
+        Sut: Service,
+    >() -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>>
+    where
+        iceoryx2::port::publisher::Publisher<Sut, u64, ()>: Send + Sync,
+    {
+        const ROUNDS: u64 = 20;
+        const SAMPLES: u64 = 16;
+        const POLL_INTERVAL: Duration = Duration::from_micros(100);
+        // The threads never panic: a panic cannot leave a spawned thread, it aborts the binary.
+        // They record the first failure instead, and every wait gives up after about 1 s, well
+        // inside the test watchdog, so the main thread reports the failure as an assertion.
+        const MAX_POLLS: u64 = 10_000;
+        const NO_FAILURE: u64 = 0;
+        const WAIT_TIMED_OUT: u64 = 1;
+        const COUNT_FAILED: u64 = 2;
+        const COUNT_CHANGED: u64 = 3;
+        const SEND_FAILED: u64 = 4;
+        const SEND_MISSED: u64 = 5;
+
+        let test = Test::<Sut>::new();
+        let service_name = generate_service_name();
+        let node = test.create_node();
+        let service = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .subscriber_max_buffer_size(SAMPLES as usize)
+            .create()?;
+
+        for round in 0..ROUNDS {
+            let sut = service.publisher_builder().create()?;
+            let connected = AtomicBool::new(false);
+            let sender_finished = AtomicBool::new(false);
+            let failure = AtomicU64::new(NO_FAILURE);
+            let fail = |code: u64| {
+                let _ =
+                    failure.compare_exchange(NO_FAILURE, code, Ordering::AcqRel, Ordering::Acquire);
+            };
+            let given_up =
+                |polls: u64| polls == MAX_POLLS || failure.load(Ordering::Acquire) != NO_FAILURE;
+            let mut subscriber = None;
+
+            thread_scope(|s| {
+                s.thread_builder().spawn(|| {
+                    let mut polls = 0;
+                    loop {
+                        match sut.number_of_connected_subscribers() {
+                            Ok(0) => (),
+                            Ok(_) => break,
+                            Err(_) => return fail(COUNT_FAILED),
+                        }
+                        polls += 1;
+                        if given_up(polls) {
+                            return fail(WAIT_TIMED_OUT);
+                        }
+                        let _ = nanosleep(POLL_INTERVAL);
+                    }
+                    connected.store(true, Ordering::Release);
+
+                    let mut polls = 0;
+                    while !sender_finished.load(Ordering::Acquire) {
+                        match sut.number_of_connected_subscribers() {
+                            Ok(1) => (),
+                            Ok(_) => return fail(COUNT_CHANGED),
+                            Err(_) => return fail(COUNT_FAILED),
+                        }
+                        polls += 1;
+                        if given_up(polls) {
+                            return fail(WAIT_TIMED_OUT);
+                        }
+                        let _ = nanosleep(POLL_INTERVAL);
+                    }
+                })?;
+
+                s.thread_builder().spawn(|| {
+                    let mut polls = 0;
+                    while !connected.load(Ordering::Acquire) {
+                        polls += 1;
+                        if given_up(polls) {
+                            return fail(WAIT_TIMED_OUT);
+                        }
+                        let _ = nanosleep(POLL_INTERVAL);
+                    }
+
+                    for value in 0..SAMPLES {
+                        match sut.send_copy(round * 100 + value) {
+                            Ok(1) => (),
+                            Ok(_) => return fail(SEND_MISSED),
+                            Err(_) => return fail(SEND_FAILED),
+                        }
+                    }
+                    sender_finished.store(true, Ordering::Release);
+                })?;
+
+                subscriber = Some(service.subscriber_builder().create().unwrap());
+
+                Ok(())
+            })
+            .unwrap();
+
+            assert_that!(failure.load(Ordering::Acquire), eq NO_FAILURE);
+            let subscriber = subscriber.unwrap();
+            for value in 0..SAMPLES {
+                let sample = subscriber.receive()?;
+                assert_that!(sample, is_some);
+                assert_that!(*sample.unwrap(), eq round * 100 + value);
+            }
+            assert_that!(subscriber.receive()?, is_none);
+        }
+
+        Ok(())
+    }
 }
