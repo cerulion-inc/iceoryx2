@@ -1130,7 +1130,7 @@ pub mod publisher {
 pub mod publisher_threadsafe {
     use core::time::Duration;
     use iceoryx2::service::Service;
-    use iceoryx2_bb_concurrency::atomic::{AtomicBool, Ordering};
+    use iceoryx2_bb_concurrency::atomic::{AtomicBool, AtomicU64, Ordering};
     use iceoryx2_bb_posix::clock::nanosleep;
     use iceoryx2_bb_posix::thread::thread_scope;
     use iceoryx2_bb_testing::assert_that;
@@ -1153,6 +1153,16 @@ pub mod publisher_threadsafe {
         const ROUNDS: u64 = 20;
         const SAMPLES: u64 = 16;
         const POLL_INTERVAL: Duration = Duration::from_micros(100);
+        // The threads never panic: a panic cannot leave a spawned thread, it aborts the binary.
+        // They record the first failure instead, and every wait gives up after about 1 s, well
+        // inside the test watchdog, so the main thread reports the failure as an assertion.
+        const MAX_POLLS: u64 = 10_000;
+        const NO_FAILURE: u64 = 0;
+        const WAIT_TIMED_OUT: u64 = 1;
+        const COUNT_FAILED: u64 = 2;
+        const COUNT_CHANGED: u64 = 3;
+        const SEND_FAILED: u64 = 4;
+        const SEND_MISSED: u64 = 5;
 
         let test = Test::<Sut>::new();
         let service_name = generate_service_name();
@@ -1167,28 +1177,63 @@ pub mod publisher_threadsafe {
             let sut = service.publisher_builder().create()?;
             let connected = AtomicBool::new(false);
             let sender_finished = AtomicBool::new(false);
+            let failure = AtomicU64::new(NO_FAILURE);
+            let fail = |code: u64| {
+                let _ =
+                    failure.compare_exchange(NO_FAILURE, code, Ordering::AcqRel, Ordering::Acquire);
+            };
+            let given_up =
+                |polls: u64| polls == MAX_POLLS || failure.load(Ordering::Acquire) != NO_FAILURE;
             let mut subscriber = None;
 
             thread_scope(|s| {
                 s.thread_builder().spawn(|| {
-                    while sut.number_of_connected_subscribers().unwrap() == 0 {
-                        nanosleep(POLL_INTERVAL).unwrap();
+                    let mut polls = 0;
+                    loop {
+                        match sut.number_of_connected_subscribers() {
+                            Ok(0) => (),
+                            Ok(_) => break,
+                            Err(_) => return fail(COUNT_FAILED),
+                        }
+                        polls += 1;
+                        if given_up(polls) {
+                            return fail(WAIT_TIMED_OUT);
+                        }
+                        let _ = nanosleep(POLL_INTERVAL);
                     }
                     connected.store(true, Ordering::Release);
 
+                    let mut polls = 0;
                     while !sender_finished.load(Ordering::Acquire) {
-                        assert_that!(sut.number_of_connected_subscribers().unwrap(), eq 1);
-                        nanosleep(POLL_INTERVAL).unwrap();
+                        match sut.number_of_connected_subscribers() {
+                            Ok(1) => (),
+                            Ok(_) => return fail(COUNT_CHANGED),
+                            Err(_) => return fail(COUNT_FAILED),
+                        }
+                        polls += 1;
+                        if given_up(polls) {
+                            return fail(WAIT_TIMED_OUT);
+                        }
+                        let _ = nanosleep(POLL_INTERVAL);
                     }
                 })?;
 
                 s.thread_builder().spawn(|| {
+                    let mut polls = 0;
                     while !connected.load(Ordering::Acquire) {
-                        nanosleep(POLL_INTERVAL).unwrap();
+                        polls += 1;
+                        if given_up(polls) {
+                            return fail(WAIT_TIMED_OUT);
+                        }
+                        let _ = nanosleep(POLL_INTERVAL);
                     }
 
                     for value in 0..SAMPLES {
-                        assert_that!(sut.send_copy(round * 100 + value).unwrap(), eq 1);
+                        match sut.send_copy(round * 100 + value) {
+                            Ok(1) => (),
+                            Ok(_) => return fail(SEND_MISSED),
+                            Err(_) => return fail(SEND_FAILED),
+                        }
                     }
                     sender_finished.store(true, Ordering::Release);
                 })?;
@@ -1199,6 +1244,7 @@ pub mod publisher_threadsafe {
             })
             .unwrap();
 
+            assert_that!(failure.load(Ordering::Acquire), eq NO_FAILURE);
             let subscriber = subscriber.unwrap();
             for value in 0..SAMPLES {
                 let sample = subscriber.receive()?;

@@ -736,10 +736,10 @@ impl<
     /// [`DegradationAction::Warn`](crate::port::DegradationAction::Warn) a warning is logged and,
     /// as with [`DegradationAction::Ignore`](crate::port::DegradationAction::Ignore), the call
     /// returns the count without that [`Subscriber`](crate::port::subscriber::Subscriber). The
-    /// count therefore never includes a subscriber a send cannot reach: a caller that waits for a
-    /// subscriber keeps waiting, or ends at its own timeout, instead of sending to nobody. The
-    /// other connections are established in every case. As with a send, the failed connection is
-    /// not retried by the next call.
+    /// count therefore never includes a subscriber whose connection could not be established: a
+    /// caller that waits for a subscriber keeps waiting, or ends at its own timeout, instead of
+    /// sending to nobody. The other connections are established in every case. As with a send,
+    /// the failed connection is not retried by the next call.
     ///
     /// # Example
     ///
