@@ -469,6 +469,13 @@ impl<Service: service::Service, Resource: ServiceResource> Sender<Service, Resou
         self.connections.len()
     }
 
+    /// Returns the number of connection slots that currently hold a connection to a receiver.
+    pub(crate) fn number_of_connections(&self) -> usize {
+        (0..self.len())
+            .filter(|index| self.get(*index).is_some())
+            .count()
+    }
+
     pub(crate) fn allocate(&self, layout: Layout) -> Result<ChunkMut, LoanError> {
         self.retrieve_returned_chunks();
         let msg = "Unable to allocate data";

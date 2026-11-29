@@ -35,3 +35,18 @@ instantiate_conformance_tests_with_module!(
     iceoryx2_conformance_tests::publisher,
     iceoryx2::service::local_threadsafe::Service
 );
+
+// Needs a publisher that is shared between threads, which only the thread-safe services allow.
+mod ipc_threadsafe_shared_publisher {
+    iceoryx2_conformance_tests::publisher_threadsafe!(
+        iceoryx2_conformance_tests::publisher,
+        iceoryx2::service::ipc_threadsafe::Service
+    );
+}
+
+mod local_threadsafe_shared_publisher {
+    iceoryx2_conformance_tests::publisher_threadsafe!(
+        iceoryx2_conformance_tests::publisher,
+        iceoryx2::service::local_threadsafe::Service
+    );
+}

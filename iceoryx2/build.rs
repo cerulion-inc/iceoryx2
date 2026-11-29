@@ -15,5 +15,8 @@ fn main() {
     // in its build script: it is set when the publisher builder takes a
     // history size of its own (`PortFactoryPublisher::history_size`).
     println!("cargo:publisher_history=1");
+    // The same for `DEP_ICEORYX2_CONNECTED_SUBSCRIBERS`: it is set when the publisher has
+    // `Publisher::number_of_connected_subscribers`.
+    println!("cargo:connected_subscribers=1");
     println!("cargo:rerun-if-changed=build.rs");
 }

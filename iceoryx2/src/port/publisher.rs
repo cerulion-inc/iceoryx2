@@ -704,6 +704,66 @@ impl<
             Some(history) => unsafe { &*history.get() }.capacity(),
         }
     }
+
+    /// Returns the number of [`Subscriber`](crate::port::subscriber::Subscriber)s this
+    /// [`Publisher`] is connected to, which is the number of them a
+    /// [`Publisher::send_copy()`] tries to deliver to right now. A
+    /// [`Subscriber`](crate::port::subscriber::Subscriber) with a full buffer is still counted,
+    /// although a send does not deliver to it when the safe overflow is disabled.
+    ///
+    /// It first runs the connection update that every send runs, so a
+    /// [`Subscriber`](crate::port::subscriber::Subscriber) that was created before the call is
+    /// counted. That is the difference to
+    /// [`DynamicConfig::number_of_subscribers()`](crate::service::dynamic_config::publish_subscribe::DynamicConfig::number_of_subscribers()),
+    /// which counts the subscribers registered at the service as soon as they claim their slot,
+    /// possibly before this [`Publisher`] can send to them. A caller that waits for a subscriber
+    /// and then sends once can rely on this count.
+    ///
+    /// The count belongs to this [`Publisher`] alone. It is neither the number of subscribers of
+    /// the service, nor does it include connections of other publishers.
+    ///
+    /// Since the call performs the connection update, it has the same side effect as
+    /// [`UpdateConnections::update_connections()`]: when a new
+    /// [`Subscriber`](crate::port::subscriber::Subscriber) requests history, the history of this
+    /// [`Publisher`] is delivered to it during the call, not only with the next send.
+    ///
+    /// When the connection to a [`Subscriber`](crate::port::subscriber::Subscriber) cannot be
+    /// established, a [`ConnectionFailure`] is returned, as it is by
+    /// [`Subscriber::has_samples()`](crate::port::subscriber::Subscriber::has_samples()).
+    /// The other connections are established nevertheless. As with a send, the failed connection
+    /// is not retried by the next call.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iceoryx2::prelude::*;
+    ///
+    /// # fn main() -> Result<(), Box<dyn core::error::Error>> {
+    /// # let node = NodeBuilder::new().create::<ipc::Service>()?;
+    /// #
+    /// # let service = node.service_builder(&"My/Funk/ServiceName".try_into()?)
+    /// #     .publish_subscribe::<u64>()
+    /// #     .open_or_create()?;
+    /// #
+    /// let publisher = service.publisher_builder().create()?;
+    /// assert_eq!(publisher.number_of_connected_subscribers()?, 0);
+    ///
+    /// let subscriber = service.subscriber_builder().create()?;
+    ///
+    /// // the new subscriber is connected, a send now reaches it
+    /// assert_eq!(publisher.number_of_connected_subscribers()?, 1);
+    /// assert_eq!(publisher.send_copy(1234)?, 1);
+    /// # drop(subscriber);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn number_of_connected_subscribers(&self) -> Result<usize, ConnectionFailure> {
+        let shared_state = self.publisher_shared_state.lock();
+        fail!(from self, when shared_state.update_connections(),
+            "Unable to count the connected subscribers since not all connections to subscribers could be established.");
+
+        Ok(shared_state.sender.number_of_connections())
+    }
 }
 
 ////////////////////////
