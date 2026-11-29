@@ -728,10 +728,18 @@ impl<
     /// [`Publisher`] is delivered to it during the call, not only with the next send.
     ///
     /// When the connection to a [`Subscriber`](crate::port::subscriber::Subscriber) cannot be
-    /// established, a [`ConnectionFailure`] is returned, as it is by
-    /// [`Subscriber::has_samples()`](crate::port::subscriber::Subscriber::has_samples()).
-    /// The other connections are established nevertheless. As with a send, the failed connection
-    /// is not retried by the next call.
+    /// established, the [`DegradationAction`](crate::port::DegradationAction) of this
+    /// [`Publisher`] decides, exactly as for a send (see
+    /// [`PortFactoryPublisher::set_degradation_handler()`](crate::service::port_factory::publisher::PortFactoryPublisher::set_degradation_handler())).
+    /// With [`DegradationAction::DegradeAndFail`](crate::port::DegradationAction::DegradeAndFail)
+    /// a [`ConnectionFailure`] is returned. With the default
+    /// [`DegradationAction::Warn`](crate::port::DegradationAction::Warn) a warning is logged and,
+    /// as with [`DegradationAction::Ignore`](crate::port::DegradationAction::Ignore), the call
+    /// returns the count without that [`Subscriber`](crate::port::subscriber::Subscriber). The
+    /// count therefore never includes a subscriber a send cannot reach: a caller that waits for a
+    /// subscriber keeps waiting, or ends at its own timeout, instead of sending to nobody. The
+    /// other connections are established in every case. As with a send, the failed connection is
+    /// not retried by the next call.
     ///
     /// # Example
     ///
