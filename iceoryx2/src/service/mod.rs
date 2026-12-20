@@ -1054,6 +1054,72 @@ pub trait Service: Debug + Sized + internal::ServiceInternal<Self> + Clone + Sen
         __internal_details::<Self>(config, &service_hash)
     }
 
+    /// Iterates over all [`PublisherDetails`](dynamic_config::publish_subscribe::PublisherDetails)
+    /// registered on a publish-subscribe [`Service`] without opening the service or registering a
+    /// node.
+    ///
+    /// Returns `Ok(true)` if the service and its dynamic configuration existed and were inspected,
+    /// `Ok(false)` if the service does not exist (or its dynamic configuration is not yet finalized
+    /// or has already been removed), or `Err(ServiceDetailsError)` if reading the static or dynamic
+    /// configuration failed.
+    ///
+    /// Because this does not open the service, it does not consume a `max_nodes` slot and works
+    /// even when the service is at its node limit. The callback is invoked directly against the
+    /// dynamic configuration without allocating per publisher; return
+    /// [`CallbackProgression::Stop`] to end iteration early.
+    ///
+    /// Note: this reports every entry currently in the service's publisher bag, including
+    /// publishers owned by nodes that have died and not yet been cleaned up. Callers that need
+    /// live-only filtering should combine this with node liveness (for example via
+    /// [`Service::details`]).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iceoryx2::prelude::*;
+    /// use iceoryx2::config::Config;
+    ///
+    /// # fn main() -> Result<(), Box<dyn core::error::Error>> {
+    /// let name = ServiceName::new("Some/PubSub/Name")?;
+    /// let existed = ipc::Service::list_publish_subscribe_publishers(
+    ///     &name,
+    ///     Config::global_config(),
+    ///     |details| {
+    ///         println!("publisher {:?} owned by {:?}", details.publisher_id, details.node_id);
+    ///         CallbackProgression::Continue
+    ///     },
+    /// )?;
+    /// let _ = existed;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn list_publish_subscribe_publishers<
+        F: FnMut(&dynamic_config::publish_subscribe::PublisherDetails) -> CallbackProgression,
+    >(
+        service_name: &ServiceName,
+        config: &config::Config,
+        mut callback: F,
+    ) -> Result<bool, ServiceDetailsError> {
+        let service_hash = ServiceHash::new::<Self::ServiceNameHasher>(
+            service_name,
+            MessagingPattern::PublishSubscribe,
+        );
+        let Some(service_config) = read_static_service_config::<Self>(config, &service_hash)?
+        else {
+            return Ok(false);
+        };
+        let Some(dynamic_config) =
+            open_dynamic_config::<Self>(config, service_config.unique_service_id())?
+        else {
+            return Ok(false);
+        };
+        let Some(ps_config) = dynamic_config.get().try_publish_subscribe() else {
+            return Err(ServiceDetailsError::ServiceInInconsistentState);
+        };
+        ps_config.list_publishers(&mut callback);
+        Ok(true)
+    }
+
     /// Returns a list of all services created under a given [`config::Config`].
     ///
     /// # Example
