@@ -237,6 +237,13 @@ impl<B: BagFamily> DynamicConfig<B> {
         }
     }
 
+    pub(crate) fn try_publish_subscribe(&self) -> Option<&publish_subscribe::DynamicConfig<B>> {
+        match &self.messaging_pattern {
+            MessagingPattern::PublishSubscribe(v) => Some(v),
+            _ => None,
+        }
+    }
+
     pub(crate) fn event(&self) -> &event::DynamicConfig<B> {
         match &self.messaging_pattern {
             MessagingPattern::Event(v) => v,

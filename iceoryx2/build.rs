@@ -18,5 +18,8 @@ fn main() {
     // The same for `DEP_ICEORYX2_CONNECTED_SUBSCRIBERS`: it is set when the publisher has
     // `Publisher::number_of_connected_subscribers`.
     println!("cargo:connected_subscribers=1");
+    // The same for `DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS`: it is set when `Service`
+    // has `Service::list_publish_subscribe_publishers`.
+    println!("cargo:list_publish_subscribe_publishers=1");
     println!("cargo:rerun-if-changed=build.rs");
 }

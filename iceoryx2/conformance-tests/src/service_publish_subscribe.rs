@@ -4279,4 +4279,163 @@ pub mod service_publish_subscribe {
         assert_that!(second, is_some);
         assert_that!(*second.unwrap(), eq 4567);
     }
+
+    #[conformance_test]
+    pub fn list_publish_subscribe_publishers_returns_false_for_missing_service<Sut: Service>() {
+        let test = Test::<Sut>::new();
+        let node = test.create_node();
+        let service_name = generate_service_name();
+
+        let mut called = false;
+        let existed = Sut::list_publish_subscribe_publishers(&service_name, node.config(), |_| {
+            called = true;
+            CallbackProgression::Continue
+        })
+        .unwrap();
+
+        assert_that!(existed, eq false);
+        assert_that!(called, eq false);
+    }
+
+    #[conformance_test]
+    pub fn list_publish_subscribe_publishers_reports_owners_without_joining_full_service<
+        Sut: Service,
+    >() {
+        let test = Test::<Sut>::new();
+        let pub_node_1 = test.create_node();
+        let pub_node_2 = test.create_node();
+        let sub_only_node = test.create_node();
+        let inspector_node = test.create_node();
+        let service_name = generate_service_name();
+
+        // Fill all 3 node slots: 2 publisher nodes + 1 subscriber-only node.
+        let svc_pub_1 = pub_node_1
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .max_nodes(3)
+            .max_publishers(2)
+            .max_subscribers(1)
+            .create()
+            .unwrap();
+        let svc_pub_2 = pub_node_2
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .open()
+            .unwrap();
+        let svc_sub = sub_only_node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .open()
+            .unwrap();
+
+        let publisher_1 = svc_pub_1.publisher_builder().create().unwrap();
+        let publisher_2 = svc_pub_2.publisher_builder().create().unwrap();
+        let _subscriber = svc_sub.subscriber_builder().create().unwrap();
+
+        // Confirm the topic is genuinely full: a 4th node cannot open it.
+        let open_err = inspector_node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .open();
+        assert_that!(open_err, is_err);
+        assert_that!(
+            open_err.err().unwrap(),
+            eq PublishSubscribeOpenError::ExceedsMaxNumberOfNodes
+        );
+
+        let before_nodes = Sut::details(
+            &service_name,
+            inspector_node.config(),
+            MessagingPattern::PublishSubscribe,
+        )
+        .unwrap()
+        .unwrap()
+        .dynamic_details
+        .unwrap()
+        .nodes
+        .len();
+        assert_that!(before_nodes, eq 3);
+
+        let mut found = vec![];
+        let existed = Sut::list_publish_subscribe_publishers(
+            &service_name,
+            inspector_node.config(),
+            |details| {
+                found.push((details.publisher_id, details.node_id));
+                CallbackProgression::Continue
+            },
+        )
+        .unwrap();
+
+        assert_that!(existed, eq true);
+        assert_that!(found, len 2);
+        let expected_1 = (publisher_1.id(), *pub_node_1.id());
+        let expected_2 = (publisher_2.id(), *pub_node_2.id());
+        assert_that!(found, contains expected_1);
+        assert_that!(found, contains expected_2);
+        // Subscriber-only node must not appear in publisher listing.
+        assert_that!(found.iter().any(|(_, nid)| nid == sub_only_node.id()), eq false);
+
+        // Inspecting must not register the inspector node.
+        let after_nodes = Sut::details(
+            &service_name,
+            inspector_node.config(),
+            MessagingPattern::PublishSubscribe,
+        )
+        .unwrap()
+        .unwrap()
+        .dynamic_details
+        .unwrap()
+        .nodes
+        .len();
+        assert_that!(after_nodes, eq 3);
+
+        // Dropping publisher_1 removes it from subsequent non-joining listings.
+        let dropped_id = publisher_1.id();
+        drop(publisher_1);
+
+        let mut after_drop = vec![];
+        let existed = Sut::list_publish_subscribe_publishers(
+            &service_name,
+            inspector_node.config(),
+            |details| {
+                after_drop.push((details.publisher_id, details.node_id));
+                CallbackProgression::Continue
+            },
+        )
+        .unwrap();
+
+        assert_that!(existed, eq true);
+        assert_that!(after_drop, len 1);
+        assert_that!(after_drop, contains expected_2);
+        assert_that!(after_drop.iter().any(|(pid, _)| *pid == dropped_id), eq false);
+    }
+
+    #[conformance_test]
+    pub fn list_publish_subscribe_publishers_stops_on_request<Sut: Service>() {
+        let test = Test::<Sut>::new();
+        let node = test.create_node();
+        let service_name = generate_service_name();
+
+        let sut = node
+            .service_builder(&service_name)
+            .publish_subscribe::<u64>()
+            .max_publishers(4)
+            .create()
+            .unwrap();
+
+        let _p1 = sut.publisher_builder().create().unwrap();
+        let _p2 = sut.publisher_builder().create().unwrap();
+        let _p3 = sut.publisher_builder().create().unwrap();
+
+        let mut counter = 0;
+        let existed = Sut::list_publish_subscribe_publishers(&service_name, node.config(), |_| {
+            counter += 1;
+            CallbackProgression::Stop
+        })
+        .unwrap();
+
+        assert_that!(existed, eq true);
+        assert_that!(counter, eq 1);
+    }
 }
