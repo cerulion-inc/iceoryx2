@@ -1223,3 +1223,192 @@ impl FileDescriptorBased for UnixDatagramReceiver {
 impl FileDescriptorManagement for UnixDatagramReceiver {}
 
 impl SynchronousMultiplexing for UnixDatagramReceiver {}
+
+
+#[cfg(unix)]
+static SHARED_UNBOUND_DATAGRAM_SENDER: iceoryx2_bb_concurrency::lazy_lock::LazyLock<
+    Result<FileDescriptor, UnixDatagramCreationError>,
+> = iceoryx2_bb_concurrency::lazy_lock::LazyLock::new(|| {
+    let raw_fd = unsafe { posix::socket(posix::PF_UNIX as posix::int, posix::SOCK_DGRAM, 0) };
+    let msg = "Unable to create shared unbound UnixDatagramSender socket";
+    if raw_fd < 0 {
+        handle_errno!(UnixDatagramCreationError, from "SharedUnixDatagramSender::init",
+            Errno::EACCES => (InsufficientPermissions, "{} due to insufficient permissions.", msg),
+            Errno::EMFILE => (PerProcessFileHandleLimitReached, "{} since the per-process limit of file descriptors was reached.", msg),
+            Errno::ENFILE => (SystemWideFileHandleLimitReached, "{} since system-wide limit of file descriptors was reached.", msg),
+            Errno::ENOBUFS => (InsufficientResources, "{} due to insufficient resources.", msg),
+            Errno::ENOMEM => (InsufficientMemory, "{} due to insufficient memory.", msg),
+            Errno::EPROTONOSUPPORT => (DatagramProtocolNotSupported, "{} since the datagram protocol is not supported by the system.", msg),
+            Errno::EPROTOTYPE => (UnixDomainSocketsNotSupported, "{} since UnixDomainSockets are not supported by the system.", msg),
+            v => (UnknownError(v as i32), "{} since an unknown error occurred ({}).", msg, v)
+        );
+    }
+
+    let fd = FileDescriptor::new(raw_fd).expect("valid socket file descriptor");
+    let flags = unsafe { posix::fcntl_int(fd.native_handle(), posix::F_GETFL, 0) };
+    if flags < 0
+        || unsafe {
+            posix::fcntl_int(
+                fd.native_handle(),
+                posix::F_SETFL,
+                flags | posix::O_NONBLOCK,
+            )
+        } < 0
+    {
+        return Err(UnixDatagramCreationError::UnknownError(Errno::get() as i32));
+    }
+
+    Ok(fd)
+});
+
+/// A lightweight sender handle that reuses one process-wide unbound non-blocking
+/// `AF_UNIX` `SOCK_DGRAM` socket and delivers datagrams with `sendto(2)`.
+///
+/// Using a single shared unbound socket avoids opening one file descriptor per
+/// destination listener while preserving non-blocking datagram delivery semantics.
+/// Unlike a connected socket (which binds to the receiver's kernel socket inode),
+/// `sendto(2)` resolves the destination path on each send; callers relying on
+/// unique per-listener paths (such as iceoryx2's `UniqueListenerId`) do not
+/// reuse socket paths across distinct listeners.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SharedUnixDatagramSender {
+    shared_fd: &'static FileDescriptor,
+    name: FilePath,
+    addr: posix::sockaddr_un,
+    addr_len: posix::socklen_t,
+}
+
+#[cfg(unix)]
+unsafe impl Send for SharedUnixDatagramSender {}
+#[cfg(unix)]
+unsafe impl Sync for SharedUnixDatagramSender {}
+
+#[cfg(unix)]
+impl Abandonable for SharedUnixDatagramSender {
+    unsafe fn abandon_in_place(_this: NonNull<Self>) {
+        // The underlying socket is process-wide and intentionally never closed per handle.
+    }
+}
+
+#[cfg(unix)]
+impl FileDescriptorBased for SharedUnixDatagramSender {
+    fn file_descriptor(&self) -> &FileDescriptor {
+        self.shared_fd
+    }
+}
+
+#[cfg(unix)]
+impl SynchronousMultiplexing for SharedUnixDatagramSender {}
+
+#[cfg(unix)]
+impl SharedUnixDatagramSender {
+    /// Opens a shared unbound sender targeting the bound unix datagram socket at `name`.
+    pub fn open(name: &FilePath) -> Result<Self, UnixDatagramSenderCreationError> {
+        let origin = "SharedUnixDatagramSender::open()";
+        let msg = "Unable to open shared unix datagram sender";
+
+        #[cfg(target_os = "android")]
+        let (addr, addr_len) = match create_android_socket_address(name) {
+            Some(v) => v,
+            None => {
+                fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(UnixDatagramCreationError::SocketNameTooLong),
+                    "{msg} since "{name}" exceeds the maximum socket path length.");
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
+        let (addr, addr_len) = {
+            if name.len() > UNIX_DOMAIN_SOCKET_PATH_LENGTH {
+                fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(UnixDatagramCreationError::SocketNameTooLong),
+                    "{msg} since "{name}" exceeds the maximum socket path length of {}.", UNIX_DOMAIN_SOCKET_PATH_LENGTH);
+            }
+            match Metadata::does_exist(&name.into(), origin, msg, FileType::Socket) {
+                Ok(true) => {}
+                Ok(false) => {
+                    fail!(from origin, with UnixDatagramSenderCreationError::DoesNotExist,
+                        "{msg} since unix datagram socket "{name}" does not exist.");
+                }
+                Err(MetadataFromPathError::InsufficientPermissions) => {
+                    fail!(from origin, with UnixDatagramSenderCreationError::InsufficientPermissions,
+                        "{msg} due to insufficient permissions for "{name}".");
+                }
+                Err(e) => {
+                    fail!(from origin, with UnixDatagramSenderCreationError::UnknownError(0),
+                        "{msg} due to metadata lookup failure for "{name}" ({e:?}).");
+                }
+            }
+            let mut socket_address = posix::sockaddr_un::new_zeroed();
+            socket_address.sun_family = posix::AF_UNIX;
+            unsafe {
+                posix::strncpy(
+                    socket_address.sun_path.as_mut_ptr(),
+                    name.as_c_str(),
+                    name.len(),
+                );
+            }
+            (socket_address, size_of::<posix::sockaddr_un>() as posix::socklen_t)
+        };
+
+        let shared_fd = match &*SHARED_UNBOUND_DATAGRAM_SENDER {
+            Ok(fd) => fd,
+            Err(e) => {
+                fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(*e),
+                    "{msg} since the process-wide unbound socket could not be created ({e:?}).");
+            }
+        };
+
+        Ok(Self {
+            shared_fd,
+            name: *name,
+            addr,
+            addr_len,
+        })
+    }
+
+    /// Returns the destination socket path.
+    pub fn name(&self) -> &FilePath {
+        &self.name
+    }
+
+    /// Tries to send `data` to the destination socket without blocking.
+    pub fn try_send(&self, data: &[u8]) -> Result<bool, UnixDatagramSendError> {
+        let bytes_sent = unsafe {
+            posix::sendto(
+                self.shared_fd.native_handle(),
+                data.as_ptr() as *const posix::void,
+                data.len(),
+                0,
+                (&self.addr as *const posix::sockaddr_un).cast::<posix::sockaddr>(),
+                self.addr_len,
+            )
+        };
+
+        let msg = "Unable to send message";
+        if bytes_sent < 0 {
+            handle_errno!(UnixDatagramSendError, from self,
+                success Errno::EAGAIN => false,
+                Errno::ENOENT => (ConnectionRefused, "{} since the destination socket no longer exists.", msg),
+                Errno::ECONNRESET => (ConnectionReset, "{} since the connection was reset by peer.", msg),
+                Errno::ECONNREFUSED => (ConnectionRefused, "{} since the connection was refused by peer.", msg),
+                Errno::EINTR => (Interrupt, "{} since an interrupt signal was received.", msg),
+                Errno::EMSGSIZE => (MessageTooLarge, "{} since the message size of {} bytes is too large to be send in one package.", msg, data.len()),
+                Errno::EIO => (IOerror, "{} since an I/O error occurred while writing to the file system.", msg),
+                Errno::EACCES => (InsufficientPermissions, "{} due to insufficient permissions.", msg),
+                Errno::EPERM => (InsufficientPermissions, "{} due to insufficient permissions.", msg),
+                Errno::ENOBUFS => (InsufficientResources, "{} due to insufficient resources.", msg),
+                Errno::ENOMEM => (InsufficientMemory, "{} due to insufficient memory.", msg),
+                Errno::ENOTCONN => (NotConnected, "{} since the socket is not yet connected.", msg),
+                v => (UnknownError(v as i32), "{} since an unknown error occurred ({}).", msg, v)
+            );
+        }
+
+        if data.len() != bytes_sent as usize {
+            fail!(from self, with UnixDatagramSendError::MessagePartiallySend(bytes_sent as u64),
+                "{} since only parts of the message of length {}. {} bytes were sent and {} remain unsent.",
+                msg, data.len(), bytes_sent, data.len() - bytes_sent as usize);
+        }
+
+        Ok(true)
+    }
+}
