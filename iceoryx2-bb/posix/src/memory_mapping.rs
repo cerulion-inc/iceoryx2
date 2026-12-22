@@ -493,8 +493,266 @@ impl MemoryMappingBuilder {
 
         trace!(from mapping, "mapped");
 
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        advise_shared_memory_block(&mapping, mapping_behavior, &mapping.file_descriptor);
+
         Ok(mapping)
     }
+}
+
+/// Linux `MADV_DONTFORK` from `<asm-generic/mman.h>`: a `fork` child does not
+/// inherit the range. `libc` is not a dependency of this crate, so the value is
+/// named here.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MADV_DONTFORK: core::ffi::c_int = 10;
+
+/// Linux `MADV_NOHUGEPAGE` from `<asm-generic/mman.h>`: the range is never
+/// backed by transparent huge pages.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MADV_NOHUGEPAGE: core::ffi::c_int = 15;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe extern "C" {
+    fn madvise(
+        addr: *mut core::ffi::c_void,
+        len: usize,
+        advice: core::ffi::c_int,
+    ) -> core::ffi::c_int;
+    fn readlink(
+        path: *const core::ffi::c_char,
+        buf: *mut core::ffi::c_char,
+        bufsiz: usize,
+    ) -> isize;
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn getenv(name: *const core::ffi::c_char) -> *const core::ffi::c_char;
+}
+
+/// Outcomes of the `MADV_DONTFORK` calls this process made on iceoryx2 shared
+/// memory blocks as they were mapped. Attempts, not live blocks: a block
+/// mapped again at a reused address is a new attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SharedMemoryDontforkOutcomes {
+    /// Calls that excluded the block from `fork` inheritance.
+    pub excluded: u32,
+    /// Calls that failed.
+    pub failed: u32,
+    /// The `errno` of the last failed call, 0 when none failed.
+    pub last_errno: i32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static SHM_DONTFORK_EXCLUDED: iceoryx2_bb_concurrency::atomic::AtomicU32 =
+    iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static SHM_DONTFORK_FAILED: iceoryx2_bb_concurrency::atomic::AtomicU32 =
+    iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static SHM_DONTFORK_LAST_ERRNO: iceoryx2_bb_concurrency::atomic::AtomicI32 =
+    iceoryx2_bb_concurrency::atomic::AtomicI32::new(0);
+
+/// The `MADV_DONTFORK` outcomes recorded so far for iceoryx2 shared memory
+/// blocks mapped in this linkage unit. Linux and Android only; other targets
+/// report zeros.
+pub fn shared_memory_dontfork_outcomes() -> SharedMemoryDontforkOutcomes {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use iceoryx2_bb_concurrency::atomic::Ordering;
+        SharedMemoryDontforkOutcomes {
+            excluded: SHM_DONTFORK_EXCLUDED.load(Ordering::Relaxed),
+            failed: SHM_DONTFORK_FAILED.load(Ordering::Relaxed),
+            last_errno: SHM_DONTFORK_LAST_ERRNO.load(Ordering::Relaxed),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        SharedMemoryDontforkOutcomes::default()
+    }
+}
+
+/// Whether `path`, the backing path of a mapped file, names a POSIX shared
+/// memory object: one under `/dev/shm/` on Linux, or under the directory the
+/// Android `shm_open` stores objects in.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_shared_memory_object_path(path: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        path.starts_with(b"/dev/shm/")
+    }
+    #[cfg(target_os = "android")]
+    {
+        android_shared_memory_dir_contains(path)
+    }
+}
+
+/// Mirrors the directory choice of the Android `shm_open`: `CERULION_SHM_DIR`
+/// when it is an absolute path, else `TMPDIR/cerulion-shm` when `TMPDIR` is
+/// absolute, else `/data/local/tmp/cerulion-shm`. A `..` component makes the
+/// directory invalid there, and then no object can be mapped, so it matches
+/// nothing here.
+#[cfg(target_os = "android")]
+fn android_shared_memory_dir_contains(path: &[u8]) -> bool {
+    fn env(name: &core::ffi::CStr) -> Option<alloc::vec::Vec<u8>> {
+        // SAFETY: `name` is a NUL-terminated constant. `getenv` returns a
+        // pointer to a NUL-terminated string owned by the environment, or
+        // null. The bytes are copied before any call that could change the
+        // environment.
+        let value = unsafe { getenv(name.as_ptr()) };
+        if value.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { core::ffi::CStr::from_ptr(value) }
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+    fn absolute_non_empty(value: Option<alloc::vec::Vec<u8>>) -> Option<alloc::vec::Vec<u8>> {
+        value.filter(|v| v.first() == Some(&b'/'))
+    }
+    let dir = absolute_non_empty(env(c"CERULION_SHM_DIR"))
+        .or_else(|| {
+            absolute_non_empty(env(c"TMPDIR")).map(|mut d| {
+                while d.len() > 1 && d.last() == Some(&b'/') {
+                    d.pop();
+                }
+                d.extend_from_slice(b"/cerulion-shm");
+                d
+            })
+        })
+        .unwrap_or_else(|| b"/data/local/tmp/cerulion-shm".to_vec());
+    if dir.split(|b| *b == b'/').any(|part| part == b"..") {
+        return false;
+    }
+    let dir = dir.strip_suffix(b"/").unwrap_or(&dir);
+    path.len() > dir.len() + 1 && path.starts_with(dir) && path[dir.len()] == b'/'
+}
+
+/// The backing path of `fd`, read through `/proc/self/fd/<fd>`. `readlink`
+/// opens nothing, so no file descriptor is taken. `Err` carries the `errno`
+/// when the link cannot be read, or `ENAMETOOLONG` when it is empty or does
+/// not fit the buffer.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn backing_path_of(fd: i32, buf: &mut [u8; 4096]) -> Result<usize, i32> {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    let mut link = [0u8; 32];
+    link[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    let mut v = fd.unsigned_abs();
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut len = PREFIX.len();
+    if fd < 0 {
+        link[len] = b'-';
+        len += 1;
+    }
+    for i in (0..n).rev() {
+        link[len] = digits[i];
+        len += 1;
+    }
+    link[len] = 0;
+    // SAFETY: `link` is NUL-terminated and `buf` is writable for its full
+    // length, which is passed as `bufsiz`. `readlink` writes at most that many
+    // bytes and does not NUL-terminate.
+    let written = unsafe { readlink(link.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len()) };
+    if written < 0 {
+        // Read errno before anything else can overwrite it.
+        return Err(Errno::get() as i32);
+    }
+    if written == 0 || written as usize >= buf.len() {
+        // An empty or truncated link cannot be matched against the directory.
+        return Err(Errno::ENAMETOOLONG as i32);
+    }
+    Ok(written as usize)
+}
+
+/// Applies `MADV_NOHUGEPAGE` and `MADV_DONTFORK` to a newly mapped shared
+/// iceoryx2 shared memory block, before its creator can write to it.
+///
+/// Only a `MAP_SHARED` mapping of a POSIX shared memory object qualifies, which
+/// is the set the `/proc/self/maps` scan in `cerulion_core` advises: shared
+/// mappings whose path names an iceoryx2 segment. Anonymous mappings and
+/// mappings of regular files are left alone. Neither advice can fail the
+/// mapping: a kernel without huge pages returns `EINVAL` for
+/// `MADV_NOHUGEPAGE`, and that is ignored. The `MADV_DONTFORK` outcome is
+/// recorded for [`shared_memory_dontfork_outcomes`].
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn advise_shared_memory_block(
+    mapping: &MemoryMapping,
+    mapping_behavior: i32,
+    file_descriptor: &Option<FileDescriptor>,
+) {
+    if mapping_behavior != posix::MAP_SHARED {
+        return;
+    }
+    let Some(fd) = file_descriptor else {
+        return;
+    };
+    let is_shm = match &mapping.file_path {
+        Some(path) => is_shared_memory_object_path(path.as_bytes()),
+        None => {
+            // SAFETY: the handle is only read, and the descriptor stays open
+            // while `mapping` holds it.
+            let raw_fd = unsafe { fd.native_handle() };
+            let mut buf = [0u8; 4096];
+            match backing_path_of(raw_fd, &mut buf) {
+                Ok(len) => is_shared_memory_object_path(&buf[..len]),
+                Err(errno) => {
+                    // The block cannot be told apart from a regular file, so it
+                    // is not advised. Count it as a failed fork exclusion so
+                    // the capture check sees that it may be inherited.
+                    record_dontfork_failure(errno);
+                    return;
+                }
+            }
+        }
+    };
+    if !is_shm {
+        return;
+    }
+    advise_range(mapping.base_address, mapping.size);
+}
+
+/// The two advice calls on `[addr, addr + len)`, with the `MADV_DONTFORK`
+/// result recorded.
+///
+/// # Safety contract upheld by the caller
+///
+/// `addr`/`len` describe a live mapping owned by this process.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn advise_range(addr: *mut u8, len: usize) {
+    use iceoryx2_bb_concurrency::atomic::Ordering;
+    // SAFETY: the caller passes a live mapping this process owns. Both
+    // advice values only set per-VMA flags; neither unmaps nor changes bytes.
+    unsafe {
+        madvise(addr.cast(), len, MADV_NOHUGEPAGE);
+    }
+    // SAFETY: as above.
+    let rc = unsafe { madvise(addr.cast(), len, MADV_DONTFORK) };
+    if rc == 0 {
+        SHM_DONTFORK_EXCLUDED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // Read errno before anything else can overwrite it.
+        let errno = Errno::get() as i32;
+        record_dontfork_failure(errno);
+    }
+}
+
+/// Counts one failed fork exclusion with its `errno`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn record_dontfork_failure(errno: i32) {
+    use iceoryx2_bb_concurrency::atomic::Ordering;
+    SHM_DONTFORK_FAILED.fetch_add(1, Ordering::Relaxed);
+    SHM_DONTFORK_LAST_ERRNO.store(errno, Ordering::Relaxed);
 }
 
 /// A memory mapping that was created with [`MemoryMappingBuilder`]. Abstraction
@@ -535,6 +793,15 @@ impl MemoryMapping {
     /// Returns a [`FileDescriptor`] when it is not an anonymous [`MemoryMapping`].
     pub fn file_descriptor(&self) -> &Option<FileDescriptor> {
         &self.file_descriptor
+    }
+
+    /// Closes the underlying [`FileDescriptor`] while keeping the memory mapping intact.
+    ///
+    /// Per POSIX `mmap(2)`, closing the file descriptor after mapping does not unmap the
+    /// region. Callers must not invoke descriptor-based operations (such as `fstat`/`fchmod`)
+    /// after calling this method.
+    pub fn close_file_descriptor(&mut self) {
+        self.file_descriptor = None;
     }
 
     /// Returns the const base address of the [`MemoryMapping`]
@@ -646,5 +913,159 @@ impl ProtectBuilder {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod shm_advice_tests {
+    use super::*;
+    use crate::creation_mode::CreationMode;
+    use crate::file_descriptor::FileDescriptorBased;
+    use crate::permission::Permission;
+    use crate::shared_memory::SharedMemoryBuilder;
+    use iceoryx2_bb_container::semantic_string::SemanticString;
+    use iceoryx2_bb_system_types::file_name::FileName;
+
+    /// The `VmFlags:` tokens of the `/proc/self/smaps` block that starts at
+    /// `addr`.
+    fn vmflags_at(addr: *const u8) -> Vec<String> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
+        let want = format!("{:x}-", addr as usize);
+        let mut inside = false;
+        for line in smaps.lines() {
+            let header = line
+                .split_whitespace()
+                .next()
+                .is_some_and(|f| f.contains('-'));
+            if header {
+                inside = line.starts_with(&want);
+            } else if !inside {
+                continue;
+            } else if let Some(rest) = line.strip_prefix("VmFlags:") {
+                return rest.split_whitespace().map(str::to_string).collect();
+            }
+        }
+        panic!("no smaps block starts at {want}");
+    }
+
+    fn has(flags: &[String], flag: &str) -> bool {
+        flags.iter().any(|f| f == flag)
+    }
+
+    fn shm_name(tag: &str) -> FileName {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        FileName::new(format!("ceradv_{tag}_{}_{nanos}", std::process::id()).as_bytes()).unwrap()
+    }
+
+    fn create_shm(name: &FileName) -> crate::shared_memory::SharedMemory {
+        SharedMemoryBuilder::new(name)
+            .creation_mode(CreationMode::PurgeAndCreate)
+            .size(SystemInfo::PageSize.value() * 2)
+            .permission(Permission::OWNER_READ_WRITE)
+            .create()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_shared_memory_block_gets_nh_and_dc_when_it_is_mapped() {
+        let name = shm_name("block");
+        let before = shared_memory_dontfork_outcomes();
+        let shm = create_shm(&name);
+        let flags = vmflags_at(shm.base_address().as_ptr());
+        assert!(has(&flags, "nh"), "MADV_NOHUGEPAGE missing: {flags:?}");
+        assert!(has(&flags, "dc"), "MADV_DONTFORK missing: {flags:?}");
+        let after = shared_memory_dontfork_outcomes();
+        assert!(after.excluded > before.excluded);
+        drop(shm);
+    }
+
+    #[test]
+    fn a_block_opened_by_a_second_mapping_gets_nh_and_dc_too() {
+        let name = shm_name("open");
+        let owner = create_shm(&name);
+        let opened = SharedMemoryBuilder::new(&name)
+            .open_existing(AccessMode::ReadWrite)
+            .unwrap();
+        let flags = vmflags_at(opened.base_address().as_ptr());
+        assert!(has(&flags, "nh") && has(&flags, "dc"), "{flags:?}");
+        drop(opened);
+        drop(owner);
+    }
+
+    #[test]
+    fn anonymous_and_regular_file_mappings_are_not_advised() {
+        let size = SystemInfo::PageSize.value() * 2;
+        let anon = MemoryMappingBuilder::from_anonymous()
+            .initial_mapping_permission(MappingPermission::ReadWrite)
+            .size(size)
+            .create()
+            .unwrap();
+        let flags = vmflags_at(anon.base_address());
+        assert!(!has(&flags, "dc"), "anonymous mapping excluded: {flags:?}");
+
+        let path = crate::testing::generate_file_path();
+        let mut file = crate::file::FileBuilder::new(&path)
+            .has_ownership(true)
+            .creation_mode(CreationMode::PurgeAndCreate)
+            .create()
+            .unwrap();
+        file.write_at(0, &vec![0u8; size]).unwrap();
+        let fd = file.file_descriptor().clone();
+        let shared_file = MemoryMappingBuilder::from_file_descriptor(fd)
+            .mapping_behavior(MappingBehavior::Shared)
+            .initial_mapping_permission(MappingPermission::ReadWrite)
+            .size(size)
+            .create()
+            .unwrap();
+        let flags = vmflags_at(shared_file.base_address());
+        assert!(
+            !has(&flags, "dc"),
+            "regular file mapping excluded: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn a_block_mapped_again_at_a_reused_address_gets_nh_and_dc() {
+        let first_name = shm_name("reuse_a");
+        let first = create_shm(&first_name);
+        let address = first.base_address().as_ptr() as u64;
+        drop(first);
+
+        // Map a new block at exactly the address the dropped block had.
+        let second_name = shm_name("reuse_b");
+        let second = SharedMemoryBuilder::new(&second_name)
+            .enforce_base_address(address)
+            .creation_mode(CreationMode::PurgeAndCreate)
+            .size(SystemInfo::PageSize.value() * 2)
+            .permission(Permission::OWNER_READ_WRITE)
+            .create()
+            .expect("map a new shared memory block at the freed address");
+        assert_eq!(
+            second.base_address().as_ptr() as u64,
+            address,
+            "the new block must sit at the reused address"
+        );
+        let flags = vmflags_at(second.base_address().as_ptr());
+        assert!(has(&flags, "nh"), "reused address lacks nh: {flags:?}");
+        assert!(has(&flags, "dc"), "reused address lacks dc: {flags:?}");
+    }
+
+    #[test]
+    fn a_failed_dontfork_is_counted_and_does_not_fail_anything() {
+        // An address that is not mapped: reserve nothing, use a range the
+        // kernel refuses with ENOMEM.
+        let before = shared_memory_dontfork_outcomes();
+        advise_range(core::ptr::null_mut(), SystemInfo::PageSize.value());
+        let after = shared_memory_dontfork_outcomes();
+        assert_eq!(after.failed, before.failed + 1);
+        assert_ne!(after.last_errno, 0);
+
+        let name = shm_name("afterfail");
+        let shm = create_shm(&name);
+        let flags = vmflags_at(shm.base_address().as_ptr());
+        assert!(has(&flags, "dc"), "{flags:?}");
     }
 }

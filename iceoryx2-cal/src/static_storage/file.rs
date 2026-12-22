@@ -150,7 +150,13 @@ impl StaticStorageLocked<Storage> for Locked {
     fn unlock(mut self, contents: &[u8]) -> Result<Storage, StaticStorageUnlockError> {
         let msg = "Failed to unlock storage";
 
-        let bytes_written = match self.static_storage.view.file.write(contents) {
+        let file = self
+            .static_storage
+            .view
+            .file
+            .as_mut()
+            .expect("locked static storage always holds an open file");
+        let bytes_written = match file.write(contents) {
             Ok(bytes_written) => bytes_written,
             Err(FileWriteError::InsufficientPermissions) => {
                 fail!(from self, with StaticStorageUnlockError::InsufficientPermissions,
@@ -176,7 +182,7 @@ impl StaticStorageLocked<Storage> for Locked {
                 msg, contents.len(), bytes_written);
         }
 
-        match self.static_storage.view.file.sync_all() {
+        match file.sync_all() {
             Ok(()) => (),
             Err(FileSyncError::Interrupt) => {
                 fail!(from self, with StaticStorageUnlockError::Interrupt,
@@ -188,12 +194,7 @@ impl StaticStorageLocked<Storage> for Locked {
             }
         }
 
-        match self
-            .static_storage
-            .view
-            .file
-            .set_permission(FINAL_PERMISSIONS)
-        {
+        match file.set_permission(FINAL_PERMISSIONS) {
             Ok(_) => (),
             Err(FileSetPermissionError::InsufficientPermissions) => {
                 fail!(from self, with StaticStorageUnlockError::InsufficientPermissions,
@@ -208,6 +209,8 @@ impl StaticStorageLocked<Storage> for Locked {
         }
 
         self.static_storage.view.len = contents.len() as u64;
+        self.static_storage.view.contents = contents.to_vec();
+        self.static_storage.view.file = None;
 
         Ok(self.static_storage)
     }
@@ -399,16 +402,25 @@ impl crate::named_concept::NamedConceptMgmt for Storage {
     }
 }
 
+/// A static storage never changes once it is unlocked. The contents are therefore kept in
+/// memory so that the file does not have to stay open, and reading still works after the owner
+/// has removed the file.
 #[derive(Debug)]
 pub struct StorageView {
-    file: File,
+    /// Only set while the storage is locked.
+    file: Option<File>,
+    contents: Vec<u8>,
+    /// Size of the file when it was opened, larger than `contents` if the file was truncated
+    /// before it could be read.
     len: u64,
 }
 
 impl Abandonable for StorageView {
     unsafe fn abandon_in_place(mut this: NonNull<Self>) {
         let this = unsafe { this.as_mut() };
-        unsafe { File::abandon_in_place(NonNull::from_mut(&mut this.file)) };
+        if let Some(file) = this.file.as_mut() {
+            unsafe { File::abandon_in_place(NonNull::from_mut(file)) };
+        }
     }
 }
 
@@ -431,30 +443,14 @@ impl crate::static_storage::StaticStorageView for StorageView {
                 msg, len, content.len());
         }
 
-        if let Err(e) = self.file.seek(0) {
-            fail!(from self, with StaticStorageReadError::InternalError,
-                "{msg} since the file position could not be set to 0. [{e:?}]");
-        }
-
-        let bytes_read = match self.file.read(content) {
-            Ok(bytes_read) => bytes_read,
-            Err(FileReadError::Interrupt) => {
-                fail!(from self,
-                      with StaticStorageReadError::Interrupt,
-                      "{} since an interrupt signal was raised.", msg);
-            }
-            Err(e) => {
-                fail!(from self,
-                    with StaticStorageReadError::InternalError,
-                    "{} due to an unknown failure while reading the file. [{e:?}]", msg);
-            }
-        };
-
+        let bytes_read = self.contents.len() as u64;
         if bytes_read != len {
             fail!(from self, with StaticStorageReadError::StaticStorageWasModified,
                         "{} since the expected read size is {} bytes but {} bytes were read instead. Was the static storage file modified?",
                         msg, len, bytes_read);
         }
+
+        content[..self.contents.len()].copy_from_slice(&self.contents);
 
         Ok(())
     }
@@ -576,7 +572,11 @@ impl crate::static_storage::StaticStorageBuilder<Storage> for Builder {
                 name: self.storage_name,
                 config: self.config,
                 has_ownership: AtomicBool::new(self.has_ownership),
-                view: StorageView { file, len: 0 },
+                view: StorageView {
+                    file: Some(file),
+                    contents: Vec::new(),
+                    len: 0,
+                },
             },
         })
     }
@@ -642,13 +642,29 @@ impl crate::static_storage::StaticStorageBuilder<Storage> for Builder {
                     with StaticStorageOpenError::InternalError,
                     "{} since the adaptive wait call failed.", msg);
             } else {
+                let len = metadata.size();
+                let mut contents = vec![0u8; len as usize];
+                let bytes_read = match file.read(&mut contents) {
+                    Ok(bytes_read) => bytes_read,
+                    Err(FileReadError::Interrupt) => {
+                        fail!(from origin, with StaticStorageOpenError::Interrupt,
+                            "{} since an interrupt signal was raised while reading the contents.", msg);
+                    }
+                    Err(e) => {
+                        fail!(from origin, with StaticStorageOpenError::InternalError,
+                            "{} due to an unknown failure while reading the contents. [{e:?}]", msg);
+                    }
+                };
+                contents.truncate(bytes_read as usize);
+
                 return Ok(Storage {
                     name: self.storage_name,
                     config: self.config,
                     has_ownership: AtomicBool::new(self.has_ownership),
                     view: StorageView {
-                        file,
-                        len: metadata.size(),
+                        file: None,
+                        contents,
+                        len,
                     },
                 });
             }
