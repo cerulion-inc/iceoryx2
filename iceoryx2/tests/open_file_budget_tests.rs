@@ -13,8 +13,18 @@
 #![cfg(target_os = "linux")]
 
 use core::time::Duration;
+use iceoryx2::port::listener::Listener;
 use iceoryx2::prelude::*;
 use iceoryx2::testing::generate_isolated_config;
+
+/// Waits for one wake-up and returns the event ids it delivered.
+fn received_ids(listener: &Listener<ipc::Service>) -> Vec<EventId> {
+    let mut ids = Vec::new();
+    listener
+        .timed_wait(|event| ids.push(event.id), Duration::from_millis(100))
+        .expect("timed_wait");
+    ids
+}
 
 fn count_open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd")
@@ -95,10 +105,7 @@ fn multi_port_process_stays_within_linear_open_file_budget() {
         assert_eq!(*sample, 42);
     }
     for listener in &listeners {
-        let ev = listener
-            .timed_wait_one(Duration::from_millis(100))
-            .expect("timed_wait_one");
-        assert_eq!(ev, Some(EventId::new(7)));
+        assert_eq!(received_ids(listener), vec![EventId::new(7)]);
     }
 
     let fds_after = count_open_fds();
@@ -117,10 +124,7 @@ fn multi_port_process_stays_within_linear_open_file_budget() {
         .notify_with_custom_event_id(EventId::new(9))
         .expect("notify after listener drop");
     for listener in &listeners {
-        let ev = listener
-            .timed_wait_one(Duration::from_millis(100))
-            .expect("timed_wait_one after drop");
-        assert_eq!(ev, Some(EventId::new(9)));
+        assert_eq!(received_ids(listener), vec![EventId::new(9)]);
     }
 
     drop((pubs, subs, notifiers, listeners, svc_subs, svc_listeners, svc_notifiers));
