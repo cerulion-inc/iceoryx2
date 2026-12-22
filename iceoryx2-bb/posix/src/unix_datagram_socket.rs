@@ -1226,9 +1226,18 @@ impl SynchronousMultiplexing for UnixDatagramReceiver {}
 
 
 #[cfg(unix)]
-static SHARED_UNBOUND_DATAGRAM_SENDER: iceoryx2_bb_concurrency::lazy_lock::LazyLock<
-    Result<FileDescriptor, UnixDatagramCreationError>,
-> = iceoryx2_bb_concurrency::lazy_lock::LazyLock::new(|| {
+static SHARED_UNBOUND_DATAGRAM_SENDER_FD: iceoryx2_bb_concurrency::atomic::AtomicI32 =
+    iceoryx2_bb_concurrency::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+fn get_or_init_shared_unbound_datagram_sender_fd() -> Result<i32, UnixDatagramCreationError> {
+    use iceoryx2_bb_concurrency::atomic::Ordering;
+
+    let existing = SHARED_UNBOUND_DATAGRAM_SENDER_FD.load(Ordering::Acquire);
+    if existing >= 0 {
+        return Ok(existing);
+    }
+
     let raw_fd = unsafe { posix::socket(posix::PF_UNIX as posix::int, posix::SOCK_DGRAM, 0) };
     let msg = "Unable to create shared unbound UnixDatagramSender socket";
     if raw_fd < 0 {
@@ -1244,22 +1253,28 @@ static SHARED_UNBOUND_DATAGRAM_SENDER: iceoryx2_bb_concurrency::lazy_lock::LazyL
         );
     }
 
-    let fd = FileDescriptor::new(raw_fd).expect("valid socket file descriptor");
-    let flags = unsafe { posix::fcntl_int(fd.native_handle(), posix::F_GETFL, 0) };
+    let flags = unsafe { posix::fcntl_int(raw_fd, posix::F_GETFL, 0) };
     if flags < 0
-        || unsafe {
-            posix::fcntl_int(
-                fd.native_handle(),
-                posix::F_SETFL,
-                flags | posix::O_NONBLOCK,
-            )
-        } < 0
+        || unsafe { posix::fcntl_int(raw_fd, posix::F_SETFL, flags | posix::O_NONBLOCK) } < 0
     {
-        return Err(UnixDatagramCreationError::UnknownError(Errno::get() as i32));
+        let err = Errno::get() as i32;
+        unsafe { posix::close(raw_fd) };
+        return Err(UnixDatagramCreationError::UnknownError(err));
     }
 
-    Ok(fd)
-});
+    match SHARED_UNBOUND_DATAGRAM_SENDER_FD.compare_exchange(
+        -1,
+        raw_fd,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => Ok(raw_fd),
+        Err(winner) => {
+            unsafe { posix::close(raw_fd) };
+            Ok(winner)
+        }
+    }
+}
 
 /// A lightweight sender handle that reuses one process-wide unbound non-blocking
 /// `AF_UNIX` `SOCK_DGRAM` socket and delivers datagrams with `sendto(2)`.
@@ -1273,7 +1288,7 @@ static SHARED_UNBOUND_DATAGRAM_SENDER: iceoryx2_bb_concurrency::lazy_lock::LazyL
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct SharedUnixDatagramSender {
-    shared_fd: &'static FileDescriptor,
+    shared_fd: FileDescriptor,
     name: FilePath,
     addr: posix::sockaddr_un,
     addr_len: posix::socklen_t,
@@ -1289,7 +1304,7 @@ impl Abandonable for SharedUnixDatagramSender {
 #[cfg(unix)]
 impl FileDescriptorBased for SharedUnixDatagramSender {
     fn file_descriptor(&self) -> &FileDescriptor {
-        self.shared_fd
+        &self.shared_fd
     }
 }
 
@@ -1345,13 +1360,14 @@ impl SharedUnixDatagramSender {
             (socket_address, size_of::<posix::sockaddr_un>() as posix::socklen_t)
         };
 
-        let shared_fd = match &*SHARED_UNBOUND_DATAGRAM_SENDER {
+        let raw_fd = match get_or_init_shared_unbound_datagram_sender_fd() {
             Ok(fd) => fd,
             Err(e) => {
-                fail!(from origin, with UnixDatagramSenderCreationError::from(*e),
+                fail!(from origin, with UnixDatagramSenderCreationError::from(e),
                     "{msg} since the process-wide unbound socket could not be created ({e:?}).");
             }
         };
+        let shared_fd = unsafe { FileDescriptor::non_owning_new_unchecked(raw_fd) };
 
         Ok(Self {
             shared_fd,
