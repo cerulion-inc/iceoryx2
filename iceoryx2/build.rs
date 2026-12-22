@@ -21,5 +21,11 @@ fn main() {
     // The same for `DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS`: it is set when `Service`
     // has `Service::list_publish_subscribe_publishers`.
     println!("cargo:list_publish_subscribe_publishers=1");
+    // The same for `DEP_ICEORYX2_SHM_ADVICE_AT_MAPPING`: it is set when every shared
+    // memory block gets `MADV_NOHUGEPAGE` and `MADV_DONTFORK` as it is mapped
+    // (`iceoryx2-bb-posix`, `MemoryMappingBuilder::create_mapping`), and the outcomes of
+    // the `MADV_DONTFORK` calls can be read with
+    // `memory_mapping::shared_memory_dontfork_outcomes`.
+    println!("cargo:shm_advice_at_mapping=1");
     println!("cargo:rerun-if-changed=build.rs");
 }
