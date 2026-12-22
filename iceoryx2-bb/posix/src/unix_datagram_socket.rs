@@ -1312,7 +1312,7 @@ impl SharedUnixDatagramSender {
         let (addr, addr_len) = match create_android_socket_address(name) {
             Some(v) => v,
             None => {
-                fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(UnixDatagramCreationError::SocketNameTooLong),
+                fail!(from origin, with UnixDatagramSenderCreationError::SocketNameTooLong,
                     "{msg} since \"{name}\" exceeds the maximum socket path length.");
             }
         };
@@ -1320,7 +1320,7 @@ impl SharedUnixDatagramSender {
         #[cfg(not(target_os = "android"))]
         let (addr, addr_len) = {
             if name.len() > UNIX_DOMAIN_SOCKET_PATH_LENGTH {
-                fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(UnixDatagramCreationError::SocketNameTooLong),
+                fail!(from origin, with UnixDatagramSenderCreationError::SocketNameTooLong,
                     "{msg} since \"{name}\" exceeds the maximum socket path length of {}.", UNIX_DOMAIN_SOCKET_PATH_LENGTH);
             }
             match Metadata::does_exist(&name.into(), origin, msg, FileType::Socket) {
@@ -1353,7 +1353,7 @@ impl SharedUnixDatagramSender {
         let shared_fd = match &*SHARED_UNBOUND_DATAGRAM_SENDER {
             Ok(fd) => fd,
             Err(e) => {
-                fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(*e),
+                fail!(from origin, with UnixDatagramSenderCreationError::from(*e),
                     "{msg} since the process-wide unbound socket could not be created ({e:?}).");
             }
         };
