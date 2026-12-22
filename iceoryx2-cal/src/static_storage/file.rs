@@ -150,7 +150,13 @@ impl StaticStorageLocked<Storage> for Locked {
     fn unlock(mut self, contents: &[u8]) -> Result<Storage, StaticStorageUnlockError> {
         let msg = "Failed to unlock storage";
 
-        let bytes_written = match self.static_storage.view.file.write(contents) {
+        let file = self
+            .static_storage
+            .view
+            .file
+            .as_mut()
+            .expect("locked static storage always holds an open file");
+        let bytes_written = match file.write(contents) {
             Ok(bytes_written) => bytes_written,
             Err(FileWriteError::InsufficientPermissions) => {
                 fail!(from self, with StaticStorageUnlockError::InsufficientPermissions,
@@ -176,7 +182,7 @@ impl StaticStorageLocked<Storage> for Locked {
                 msg, contents.len(), bytes_written);
         }
 
-        match self.static_storage.view.file.sync_all() {
+        match file.sync_all() {
             Ok(()) => (),
             Err(FileSyncError::Interrupt) => {
                 fail!(from self, with StaticStorageUnlockError::Interrupt,
@@ -188,12 +194,7 @@ impl StaticStorageLocked<Storage> for Locked {
             }
         }
 
-        match self
-            .static_storage
-            .view
-            .file
-            .set_permission(FINAL_PERMISSIONS)
-        {
+        match file.set_permission(FINAL_PERMISSIONS) {
             Ok(_) => (),
             Err(FileSetPermissionError::InsufficientPermissions) => {
                 fail!(from self, with StaticStorageUnlockError::InsufficientPermissions,
@@ -208,6 +209,7 @@ impl StaticStorageLocked<Storage> for Locked {
         }
 
         self.static_storage.view.len = contents.len() as u64;
+        self.static_storage.view.file = None;
 
         Ok(self.static_storage)
     }
@@ -401,14 +403,17 @@ impl crate::named_concept::NamedConceptMgmt for Storage {
 
 #[derive(Debug)]
 pub struct StorageView {
-    file: File,
+    path: FilePath,
+    file: Option<File>,
     len: u64,
 }
 
 impl Abandonable for StorageView {
     unsafe fn abandon_in_place(mut this: NonNull<Self>) {
         let this = unsafe { this.as_mut() };
-        unsafe { File::abandon_in_place(NonNull::from_mut(&mut this.file)) };
+        if let Some(file) = this.file.as_mut() {
+            unsafe { File::abandon_in_place(NonNull::from_mut(file)) };
+        }
     }
 }
 
@@ -431,12 +436,28 @@ impl crate::static_storage::StaticStorageView for StorageView {
                 msg, len, content.len());
         }
 
-        if let Err(e) = self.file.seek(0) {
-            fail!(from self, with StaticStorageReadError::InternalError,
-                "{msg} since the file position could not be set to 0. [{e:?}]");
-        }
+        let transient_file;
+        let file = match &self.file {
+            Some(file) => {
+                if let Err(e) = file.seek(0) {
+                    fail!(from self, with StaticStorageReadError::InternalError,
+                        "{msg} since the file position could not be set to 0. [{e:?}]");
+                }
+                file
+            }
+            None => {
+                transient_file = match FileBuilder::new(&self.path).open_existing(AccessMode::Read) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        fail!(from self, with StaticStorageReadError::InternalError,
+                            "{msg} since the static storage file could not be opened for reading. [{e:?}]");
+                    }
+                };
+                &transient_file
+            }
+        };
 
-        let bytes_read = match self.file.read(content) {
+        let bytes_read = match file.read(content) {
             Ok(bytes_read) => bytes_read,
             Err(FileReadError::Interrupt) => {
                 fail!(from self,
@@ -543,7 +564,8 @@ impl crate::static_storage::StaticStorageBuilder<Storage> for Builder {
         }
 
         // create File
-        let file = match FileBuilder::new(&self.config.path_for(&self.storage_name))
+        let path = self.config.path_for(&self.storage_name);
+        let file = match FileBuilder::new(&path)
             .creation_mode(CreationMode::CreateExclusive)
             .permission(INIT_PERMISSIONS)
             .create()
@@ -576,7 +598,7 @@ impl crate::static_storage::StaticStorageBuilder<Storage> for Builder {
                 name: self.storage_name,
                 config: self.config,
                 has_ownership: AtomicBool::new(self.has_ownership),
-                view: StorageView { file, len: 0 },
+                view: StorageView { path, file: Some(file), len: 0 },
             },
         })
     }
@@ -585,7 +607,8 @@ impl crate::static_storage::StaticStorageBuilder<Storage> for Builder {
         let msg = "Unable to open static storage";
         let origin = "static_storage::File::Builder::open()";
 
-        let file = match FileBuilder::new(&self.config.path_for(&self.storage_name))
+        let path = self.config.path_for(&self.storage_name);
+        let file = match FileBuilder::new(&path)
             .open_existing(AccessMode::Read)
         {
             Ok(file) => file,
@@ -647,7 +670,8 @@ impl crate::static_storage::StaticStorageBuilder<Storage> for Builder {
                     config: self.config,
                     has_ownership: AtomicBool::new(self.has_ownership),
                     view: StorageView {
-                        file,
+                        path,
+                        file: None,
                         len: metadata.size(),
                     },
                 });
