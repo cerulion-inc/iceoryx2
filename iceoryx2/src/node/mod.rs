@@ -168,18 +168,24 @@ use iceoryx2_bb_elementary_traits::zero_copy_send::ZeroCopySend;
 use iceoryx2_bb_posix::adaptive_wait::{AdaptiveWaitBuilder, AdaptiveWaitStrategy};
 use iceoryx2_bb_posix::clock::Time;
 use iceoryx2_bb_posix::clock::{NanosleepError, nanosleep};
+use iceoryx2_bb_posix::directory::{Directory, DirectoryOpenError, DirectoryReadError};
+use iceoryx2_bb_posix::file_type::FileType;
+use iceoryx2_bb_posix::metadata::MetadataFromPathError;
 use iceoryx2_bb_posix::mutex::Handle;
 use iceoryx2_bb_posix::mutex::Mutex;
 use iceoryx2_bb_posix::mutex::MutexBuilder;
 use iceoryx2_bb_posix::mutex::MutexHandle;
 use iceoryx2_bb_posix::mutex::MutexType;
+use iceoryx2_bb_posix::permission::Permission;
 use iceoryx2_bb_posix::process::Process;
 use iceoryx2_bb_posix::process::ProcessId;
 use iceoryx2_bb_posix::signal::SignalHandler;
 use iceoryx2_bb_system_types::file_name::FileName;
 use iceoryx2_cal::bag::BagFamily;
 use iceoryx2_cal::bag::BagHandleFamily;
-use iceoryx2_cal::named_concept::{NamedConceptPathHintRemoveError, NamedConceptRemoveError};
+use iceoryx2_cal::named_concept::{
+    NamedConceptConfiguration, NamedConceptPathHintRemoveError, NamedConceptRemoveError,
+};
 use iceoryx2_cal::{
     monitoring::*, named_concept::NamedConceptListError, serialize::*, static_storage::*,
 };
@@ -629,9 +635,13 @@ impl<Service: service::Service> DeadNodeView<Service> {
                         "{} since the monitor cleaner lock could not be acquired.", msg);
 
         let mut cleanup_failure = Ok(());
+        let mut any_service_busy = false;
         let remove_node_from_service = |service_hash: &ServiceHash| {
             match Service::__internal_remove_node_from_service(self.id(), service_hash, config) {
-                Ok(()) => (),
+                Ok(true) => (),
+                Ok(false) => {
+                    any_service_busy = true;
+                }
                 Err(ServiceRemoveNodeError::VersionMismatch) => {
                     cleanup_failure = Err(NodeCleanupFailure::VersionMismatch);
                     debug!(from self,
@@ -671,6 +681,10 @@ impl<Service: service::Service> DeadNodeView<Service> {
             }
         };
 
+        if any_service_busy {
+            cleaner.abandon();
+            return Err(NodeCleanupFailure::AnotherInstanceIsCleaningUpTheNode);
+        }
         cleanup_failure?;
 
         // remove the port tags last, after the ports have been removed from the service;
@@ -719,7 +733,7 @@ impl<Service: service::Service> DeadNodeView<Service> {
 
         cleanup_failure?;
 
-        match remove_node::<Service>(*self.id(), config) {
+        match remove_node::<Service>(*self.id(), config, true) {
             Ok(_) => {
                 drop(cleaner);
                 Ok(())
@@ -770,12 +784,66 @@ impl<Service: service::Service> DeadNodeView<Service> {
     }
 }
 
+fn list_including_unfinished<Service: service::Service>(
+    config: &<Service::StaticStorage as NamedConceptMgmt>::Configuration,
+) -> Result<Vec<FileName>, NamedConceptListError> {
+    let mut names = <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config)?;
+    let path = config.get_path_hint();
+
+    match Directory::does_exist(path) {
+        Ok(true) => (),
+        Ok(false) => return Ok(names),
+        Err(MetadataFromPathError::InsufficientPermissions) => {
+            return Err(NamedConceptListError::InsufficientPermissions);
+        }
+        Err(_) => {
+            return Err(NamedConceptListError::InternalError);
+        }
+    }
+
+    let directory = match Directory::new(path) {
+        Ok(directory) => directory,
+        Err(DirectoryOpenError::InsufficientPermissions) => {
+            return Err(NamedConceptListError::InsufficientPermissions);
+        }
+        Err(DirectoryOpenError::DoesNotExist) => return Ok(names),
+        Err(_) => return Err(NamedConceptListError::InternalError),
+    };
+
+    let entries = match directory.contents() {
+        Ok(entries) => entries,
+        Err(DirectoryReadError::InsufficientPermissions) => {
+            return Err(NamedConceptListError::InsufficientPermissions);
+        }
+        Err(_) => return Err(NamedConceptListError::InternalError),
+    };
+
+    for entry in &entries {
+        let metadata = entry.metadata();
+        if metadata.file_type() == FileType::File
+            && metadata.permission() == Permission::OWNER_READ_WRITE
+            && let Some(name) = config.extract_name_from_file(entry.name())
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+
+    Ok(names)
+}
+
 fn acquire_all_node_detail_storages<Service: service::Service>(
     origin: &str,
     config: &<Service::StaticStorage as NamedConceptMgmt>::Configuration,
+    include_unfinished: bool,
 ) -> Result<Vec<FileName>, NodeCleanupFailure> {
     let msg = "Unable to list all node detail storages";
-    match <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config) {
+    let list_result = if include_unfinished {
+        list_including_unfinished::<Service>(config)
+    } else {
+        <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config)
+    };
+    match list_result {
         Ok(v) => Ok(v),
         Err(NamedConceptListError::InsufficientPermissions) => {
             fail!(from origin, with NodeCleanupFailure::InsufficientPermissions,
@@ -838,6 +906,7 @@ fn remove_node_details_directory<Service: service::Service>(
 fn remove_node<Service: service::Service>(
     id: UniqueNodeId,
     config: &Config,
+    include_unfinished: bool,
 ) -> Result<bool, NodeCleanupFailure> {
     let origin = format!(
         "remove_node<{}>({:?})",
@@ -846,7 +915,8 @@ fn remove_node<Service: service::Service>(
     );
 
     let details_config = node_details_config::<Service>(config, &id);
-    let detail_storages = acquire_all_node_detail_storages::<Service>(&origin, &details_config)?;
+    let detail_storages =
+        acquire_all_node_detail_storages::<Service>(&origin, &details_config, include_unfinished)?;
     remove_detail_storages::<Service>(&origin, detail_storages, &details_config)?;
     remove_node_details_directory::<Service>(config, &id)?;
 
@@ -1028,7 +1098,7 @@ impl<Service: service::Service> Drop for SharedNodeState<Service> {
                 self.blocking_cleanup_dead_nodes(Duration::ZERO);
             }
 
-            warn!(from self, when remove_node::<Service>(self.id, config),
+            warn!(from self, when remove_node::<Service>(self.id, config, false),
                 "Unable to remove node resources.");
         }
 
@@ -1475,9 +1545,8 @@ impl<Service: service::Service> Node<Service> {
     ) -> Result<(), NodeReadPortTagsFailure> {
         let origin = "Node::service_tags()";
         let msg = format!("Unable to acquire all port tags of the node {node_id:?}");
-        match <Service::StaticStorage as NamedConceptMgmt>::list_cfg(&port_tag_config::<Service>(
-            config, node_id,
-        )) {
+        let tag_cfg = port_tag_config::<Service>(config, node_id);
+        match list_including_unfinished::<Service>(&tag_cfg) {
             Ok(tags) => {
                 for tag in &tags {
                     if let Ok(v) = tag.to_string().parse::<u128>() {
@@ -1508,9 +1577,8 @@ impl<Service: service::Service> Node<Service> {
     ) -> Result<(), NodeReadServiceTagsFailure> {
         let origin = "Node::service_tags()";
         let msg = format!("Unable to acquire all service tags of the node {node_id:?}");
-        match <Service::StaticStorage as NamedConceptMgmt>::list_cfg(
-            &service_tag_config::<Service>(config, node_id),
-        ) {
+        let tag_cfg = service_tag_config::<Service>(config, node_id);
+        match list_including_unfinished::<Service>(&tag_cfg) {
             Ok(tags) => {
                 for tag in &tags {
                     if let Ok(v) = tag.try_into() {
