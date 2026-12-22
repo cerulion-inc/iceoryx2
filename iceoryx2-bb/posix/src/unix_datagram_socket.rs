@@ -1313,7 +1313,7 @@ impl SharedUnixDatagramSender {
             Some(v) => v,
             None => {
                 fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(UnixDatagramCreationError::SocketNameTooLong),
-                    "{msg} since "{name}" exceeds the maximum socket path length.");
+                    "{msg} since \"{name}\" exceeds the maximum socket path length.");
             }
         };
 
@@ -1321,21 +1321,21 @@ impl SharedUnixDatagramSender {
         let (addr, addr_len) = {
             if name.len() > UNIX_DOMAIN_SOCKET_PATH_LENGTH {
                 fail!(from origin, with UnixDatagramSenderCreationError::CreationFailed(UnixDatagramCreationError::SocketNameTooLong),
-                    "{msg} since "{name}" exceeds the maximum socket path length of {}.", UNIX_DOMAIN_SOCKET_PATH_LENGTH);
+                    "{msg} since \"{name}\" exceeds the maximum socket path length of {}.", UNIX_DOMAIN_SOCKET_PATH_LENGTH);
             }
             match Metadata::does_exist(&name.into(), origin, msg, FileType::Socket) {
                 Ok(true) => {}
                 Ok(false) => {
                     fail!(from origin, with UnixDatagramSenderCreationError::DoesNotExist,
-                        "{msg} since unix datagram socket "{name}" does not exist.");
+                        "{msg} since unix datagram socket \"{name}\" does not exist.");
                 }
                 Err(MetadataFromPathError::InsufficientPermissions) => {
                     fail!(from origin, with UnixDatagramSenderCreationError::InsufficientPermissions,
-                        "{msg} due to insufficient permissions for "{name}".");
+                        "{msg} due to insufficient permissions for \"{name}\".");
                 }
                 Err(e) => {
                     fail!(from origin, with UnixDatagramSenderCreationError::UnknownError(0),
-                        "{msg} due to metadata lookup failure for "{name}" ({e:?}).");
+                        "{msg} due to metadata lookup failure for \"{name}\" ({e:?}).");
                 }
             }
             let mut socket_address = posix::sockaddr_un::new_zeroed();
