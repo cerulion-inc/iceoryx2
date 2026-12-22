@@ -12,6 +12,9 @@
 
 #![cfg(unix)]
 
+// Provides the default logger the log crate links against.
+extern crate iceoryx2_bb_loggers;
+
 use iceoryx2_bb_container::semantic_string::SemanticString;
 use iceoryx2_bb_posix::config::UNIX_DOMAIN_SOCKET_PATH_LENGTH;
 use iceoryx2_bb_posix::creation_mode::CreationMode;
