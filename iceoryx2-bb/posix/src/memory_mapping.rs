@@ -559,11 +559,11 @@ static SHM_DONTFORK_LAST_ERRNO: iceoryx2_bb_concurrency::atomic::AtomicI32 =
 pub fn shared_memory_dontfork_outcomes() -> SharedMemoryDontforkOutcomes {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        use iceoryx2_bb_concurrency::atomic::Ordering::Relaxed;
+        use iceoryx2_bb_concurrency::atomic::Ordering;
         SharedMemoryDontforkOutcomes {
-            excluded: SHM_DONTFORK_EXCLUDED.load(Relaxed),
-            failed: SHM_DONTFORK_FAILED.load(Relaxed),
-            last_errno: SHM_DONTFORK_LAST_ERRNO.load(Relaxed),
+            excluded: SHM_DONTFORK_EXCLUDED.load(Ordering::Relaxed),
+            failed: SHM_DONTFORK_FAILED.load(Ordering::Relaxed),
+            last_errno: SHM_DONTFORK_LAST_ERRNO.load(Ordering::Relaxed),
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -730,7 +730,7 @@ fn advise_shared_memory_block(
 /// `addr`/`len` describe a live mapping owned by this process.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn advise_range(addr: *mut u8, len: usize) {
-    use iceoryx2_bb_concurrency::atomic::Ordering::Relaxed;
+    use iceoryx2_bb_concurrency::atomic::Ordering;
     // SAFETY: the caller passes a live mapping this process owns. Both
     // advice values only set per-VMA flags; neither unmaps nor changes bytes.
     unsafe {
@@ -739,7 +739,7 @@ fn advise_range(addr: *mut u8, len: usize) {
     // SAFETY: as above.
     let rc = unsafe { madvise(addr.cast(), len, MADV_DONTFORK) };
     if rc == 0 {
-        SHM_DONTFORK_EXCLUDED.fetch_add(1, Relaxed);
+        SHM_DONTFORK_EXCLUDED.fetch_add(1, Ordering::Relaxed);
     } else {
         // Read errno before anything else can overwrite it.
         let errno = Errno::get() as i32;
@@ -750,9 +750,9 @@ fn advise_range(addr: *mut u8, len: usize) {
 /// Counts one failed fork exclusion with its `errno`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn record_dontfork_failure(errno: i32) {
-    use iceoryx2_bb_concurrency::atomic::Ordering::Relaxed;
-    SHM_DONTFORK_FAILED.fetch_add(1, Relaxed);
-    SHM_DONTFORK_LAST_ERRNO.store(errno, Relaxed);
+    use iceoryx2_bb_concurrency::atomic::Ordering;
+    SHM_DONTFORK_FAILED.fetch_add(1, Ordering::Relaxed);
+    SHM_DONTFORK_LAST_ERRNO.store(errno, Ordering::Relaxed);
 }
 
 /// A memory mapping that was created with [`MemoryMappingBuilder`]. Abstraction
