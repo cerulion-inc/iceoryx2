@@ -544,12 +544,12 @@ pub struct SharedMemoryDontforkOutcomes {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static SHM_DONTFORK_EXCLUDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SHM_DONTFORK_EXCLUDED: iceoryx2_bb_concurrency::atomic::AtomicU32 = iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static SHM_DONTFORK_FAILED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SHM_DONTFORK_FAILED: iceoryx2_bb_concurrency::atomic::AtomicU32 = iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static SHM_DONTFORK_LAST_ERRNO: core::sync::atomic::AtomicI32 =
-    core::sync::atomic::AtomicI32::new(0);
+static SHM_DONTFORK_LAST_ERRNO: iceoryx2_bb_concurrency::atomic::AtomicI32 =
+    iceoryx2_bb_concurrency::atomic::AtomicI32::new(0);
 
 /// The `MADV_DONTFORK` outcomes recorded so far for iceoryx2 shared memory
 /// blocks mapped in this linkage unit. Linux and Android only; other targets
@@ -557,7 +557,7 @@ static SHM_DONTFORK_LAST_ERRNO: core::sync::atomic::AtomicI32 =
 pub fn shared_memory_dontfork_outcomes() -> SharedMemoryDontforkOutcomes {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        use core::sync::atomic::Ordering::Relaxed;
+        use iceoryx2_bb_concurrency::atomic::Ordering::Relaxed;
         SharedMemoryDontforkOutcomes {
             excluded: SHM_DONTFORK_EXCLUDED.load(Relaxed),
             failed: SHM_DONTFORK_FAILED.load(Relaxed),
@@ -728,7 +728,7 @@ fn advise_shared_memory_block(
 /// `addr`/`len` describe a live mapping owned by this process.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn advise_range(addr: *mut u8, len: usize) {
-    use core::sync::atomic::Ordering::Relaxed;
+    use iceoryx2_bb_concurrency::atomic::Ordering::Relaxed;
     // SAFETY: the caller passes a live mapping this process owns. Both
     // advice values only set per-VMA flags; neither unmaps nor changes bytes.
     unsafe {
@@ -748,7 +748,7 @@ fn advise_range(addr: *mut u8, len: usize) {
 /// Counts one failed fork exclusion with its `errno`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn record_dontfork_failure(errno: i32) {
-    use core::sync::atomic::Ordering::Relaxed;
+    use iceoryx2_bb_concurrency::atomic::Ordering::Relaxed;
     SHM_DONTFORK_FAILED.fetch_add(1, Relaxed);
     SHM_DONTFORK_LAST_ERRNO.store(errno, Relaxed);
 }
