@@ -140,7 +140,7 @@ fn shared_sender_rejects_overlong_path_and_missing_socket() {
     if let Ok(long_path) = FilePath::new(&raw) {
         assert_eq!(
             SharedUnixDatagramSender::open(&long_path).unwrap_err(),
-            UnixDatagramSenderCreationError::SocketNameTooLong
+            UnixDatagramSenderCreationError::from(UnixDatagramCreationError::SocketNameTooLong)
         );
     }
 }
