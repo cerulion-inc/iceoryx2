@@ -930,8 +930,8 @@ mod shm_advice_tests {
                 .is_some_and(|f| f.contains('-'));
             if header {
                 inside = line.starts_with(&want);
-            } else if inside {
-                if let Some(rest) = line.strip_prefix("VmFlags:") {
+            } else if let Some(rest) = line.strip_prefix("VmFlags:") {
+                if inside {
                     return rest.split_whitespace().map(str::to_string).collect();
                 }
             }
