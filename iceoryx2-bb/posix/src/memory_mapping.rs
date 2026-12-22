@@ -537,6 +537,15 @@ impl MemoryMapping {
         &self.file_descriptor
     }
 
+    /// Closes the underlying [`FileDescriptor`] while keeping the memory mapping intact.
+    ///
+    /// Per POSIX `mmap(2)`, closing the file descriptor after mapping does not unmap the
+    /// region. Callers must not invoke descriptor-based operations (such as `fstat`/`fchmod`)
+    /// after calling this method.
+    pub fn close_file_descriptor(&mut self) {
+        self.file_descriptor = None;
+    }
+
     /// Returns the const base address of the [`MemoryMapping`]
     pub fn base_address(&self) -> *const u8 {
         self.base_address
