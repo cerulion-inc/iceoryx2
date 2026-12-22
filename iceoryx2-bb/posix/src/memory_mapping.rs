@@ -930,10 +930,10 @@ mod shm_advice_tests {
                 .is_some_and(|f| f.contains('-'));
             if header {
                 inside = line.starts_with(&want);
+            } else if !inside {
+                continue;
             } else if let Some(rest) = line.strip_prefix("VmFlags:") {
-                if inside {
-                    return rest.split_whitespace().map(str::to_string).collect();
-                }
+                return rest.split_whitespace().map(str::to_string).collect();
             }
         }
         panic!("no smaps block starts at {want}");
