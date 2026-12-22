@@ -1280,11 +1280,6 @@ pub struct SharedUnixDatagramSender {
 }
 
 #[cfg(unix)]
-unsafe impl Send for SharedUnixDatagramSender {}
-#[cfg(unix)]
-unsafe impl Sync for SharedUnixDatagramSender {}
-
-#[cfg(unix)]
 impl Abandonable for SharedUnixDatagramSender {
     unsafe fn abandon_in_place(_this: NonNull<Self>) {
         // The underlying socket is process-wide and intentionally never closed per handle.
