@@ -23,12 +23,15 @@ use iceoryx2_bb_posix::unix_datagram_socket::{
 };
 use iceoryx2_bb_system_types::file_path::FilePath;
 
+// The posix platform layer does not wrap these calls, so the fork test declares them itself.
+unsafe extern "C" {
+    fn fork() -> i32;
+    fn _exit(status: i32) -> !;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+
 fn unique_socket_path(tag: &str) -> FilePath {
-    let p = format!(
-        "/tmp/iox2_shared_uds_{}_{}.sock",
-        std::process::id(),
-        tag
-    );
+    let p = format!("/tmp/iox2_shared_uds_{}_{}.sock", std::process::id(), tag);
     let _ = std::fs::remove_file(&p);
     FilePath::new(p.as_bytes()).expect("valid FilePath")
 }
@@ -57,17 +60,19 @@ fn shared_sender_reuses_one_fd_and_reports_receiver_gone() {
         "both handles must share one unbound socket fd"
     );
 
-    assert_eq!(s1.try_send(&[1u8]).unwrap(), true);
+    assert!(s1.try_send(&[1u8]).unwrap());
     let mut buf = [0u8; 4];
     assert_eq!(r1.try_receive(&mut buf).unwrap(), 1);
     assert_eq!(buf[0], 1);
 
     drop(r1);
-    let err = s1.try_send(&[2u8]).expect_err("send after receiver drop must fail");
+    let err = s1
+        .try_send(&[2u8])
+        .expect_err("send after receiver drop must fail");
     assert_eq!(err, UnixDatagramSendError::ConnectionRefused);
 
     // Other receiver still works on the same shared fd
-    assert_eq!(s2.try_send(&[3u8]).unwrap(), true);
+    assert!(s2.try_send(&[3u8]).unwrap());
     assert_eq!(r2.try_receive(&mut buf).unwrap(), 1);
     assert_eq!(buf[0], 3);
     drop(r2);
@@ -94,7 +99,7 @@ fn shared_sender_path_replacement_delivers_to_new_receiver_at_same_path() {
         .create()
         .expect("create r2 at same path");
 
-    assert_eq!(s.try_send(&[9u8]).unwrap(), true);
+    assert!(s.try_send(&[9u8]).unwrap());
     let mut buf = [0u8; 4];
     assert_eq!(r2.try_receive(&mut buf).unwrap(), 1);
     assert_eq!(buf[0], 9);
@@ -123,7 +128,10 @@ fn shared_sender_handles_full_queue_nonblocking() {
             Err(e) => panic!("unexpected send error while filling queue: {e:?}"),
         }
     }
-    assert!(saw_backpressure, "expected non-blocking EAGAIN/ENOBUFS on full receiver queue");
+    assert!(
+        saw_backpressure,
+        "expected non-blocking EAGAIN/ENOBUFS on full receiver queue"
+    );
 }
 
 #[test]
@@ -161,7 +169,7 @@ fn shared_sender_works_across_fork_and_threads() {
     for t in 0..4u8 {
         let sc = s_arc.clone();
         handles.push(std::thread::spawn(move || {
-            assert_eq!(sc.try_send(&[t + 10]).unwrap(), true);
+            assert!(sc.try_send(&[t + 10]).unwrap());
         }));
     }
     for h in handles {
@@ -169,16 +177,20 @@ fn shared_sender_works_across_fork_and_threads() {
     }
 
     // Fork test: child sends on inherited unbound socket fd without disrupting parent
-    let pid = unsafe { iceoryx2_pal_posix::posix::fork() };
+    let pid = unsafe { fork() };
     assert!(pid >= 0, "fork failed");
     if pid == 0 {
         let ok = s_arc.try_send(&[99u8]).unwrap_or(false);
-        unsafe { iceoryx2_pal_posix::posix::_exit(if ok { 0 } else { 1 }) };
+        unsafe { _exit(if ok { 0 } else { 1 }) };
     }
     let mut status = 0;
-    unsafe { iceoryx2_pal_posix::posix::waitpid(pid, &mut status, 0) };
+    assert_eq!(
+        unsafe { waitpid(pid, &mut status, 0) },
+        pid,
+        "waiting for the child failed"
+    );
     assert_eq!(status, 0, "child send after fork failed");
-    assert_eq!(s_arc.try_send(&[100u8]).unwrap(), true);
+    assert!(s_arc.try_send(&[100u8]).unwrap());
 
     let mut received = Vec::new();
     let mut buf = [0u8; 4];
