@@ -544,9 +544,11 @@ pub struct SharedMemoryDontforkOutcomes {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static SHM_DONTFORK_EXCLUDED: iceoryx2_bb_concurrency::atomic::AtomicU32 = iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
+static SHM_DONTFORK_EXCLUDED: iceoryx2_bb_concurrency::atomic::AtomicU32 =
+    iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static SHM_DONTFORK_FAILED: iceoryx2_bb_concurrency::atomic::AtomicU32 = iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
+static SHM_DONTFORK_FAILED: iceoryx2_bb_concurrency::atomic::AtomicU32 =
+    iceoryx2_bb_concurrency::atomic::AtomicU32::new(0);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static SHM_DONTFORK_LAST_ERRNO: iceoryx2_bb_concurrency::atomic::AtomicI32 =
     iceoryx2_bb_concurrency::atomic::AtomicI32::new(0);
