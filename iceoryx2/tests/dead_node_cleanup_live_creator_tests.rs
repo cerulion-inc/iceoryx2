@@ -716,6 +716,8 @@ fn child_role_entrypoint() {
             let _ = std::io::stdout().flush();
             let mut buf = String::new();
             std::io::stdin().read_line(&mut buf).expect("read CREATE");
+            println!("LIVE_CREATING");
+            let _ = std::io::stdout().flush();
             let svc = node
                 .service_builder(&svc_name.as_str().try_into().expect("svc name"))
                 .publish_subscribe::<u64>()
@@ -947,6 +949,8 @@ fn child_role_entrypoint() {
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
+            println!("OOC_STARTED");
+            let _ = std::io::stdout().flush();
             let start = Instant::now();
             let deadline = start + Duration::from_secs(6);
             while Instant::now() < deadline {
@@ -1810,8 +1814,12 @@ fn run_b1_open_or_create_recovery(num_openers: usize) {
         writeln!(p.stdin.as_mut().expect("ooc stdin"), "GO").expect("write GO");
     }
 
-    // Give openers a brief moment to enter open() and create their live tags.
-    std::thread::sleep(Duration::from_millis(30));
+    for (_, out) in &mut openers {
+        assert!(
+            wait_for_stdout_line(out, "OOC_STARTED"),
+            "opener did not acknowledge GO"
+        );
+    }
 
     // 3. Periodically run cleaner sweeps while openers retry open_or_create().
     let mut sweeps = 0usize;
@@ -2592,7 +2600,10 @@ fn fixed_creator_waiting_on_lock_while_cleaner_uses_full_wait_limit_succeeds() {
 
         // Start fixed create() while cleaner is confirmed holding .service_lock.
         writeln!(fixed_cre.stdin.as_mut().expect("fixed cre stdin"), "CREATE").expect("CREATE");
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            wait_for_stdout_line(&mut fixed_cre_out, "LIVE_CREATING"),
+            "fixed creator did not acknowledge CREATE"
+        );
 
         // Kill stalled candidate with ~500 ms of the 600 ms cleaner budget remaining.
         let _ = cre220.kill();
@@ -2733,7 +2744,12 @@ fn same_pid_5b_missing_dynamic_3_older_openers_recovers() {
     for (p, _) in &mut openers {
         writeln!(p.stdin.as_mut().expect("ooc stdin"), "GO").expect("write GO");
     }
-    std::thread::sleep(Duration::from_millis(30));
+    for (_, out) in &mut openers {
+        assert!(
+            wait_for_stdout_line(out, "OOC_STARTED"),
+            "opener did not acknowledge GO"
+        );
+    }
 
     // 4. Periodically run cleaner sweeps until an opener recovers the topic.
     let mut sweeps = 0usize;
@@ -2853,7 +2869,12 @@ fn same_pid_paused_220_creator_with_3_retrying_openers_survives() {
     for (p, _) in &mut openers {
         writeln!(p.stdin.as_mut().expect("ooc stdin"), "GO").expect("write GO");
     }
-    std::thread::sleep(Duration::from_millis(30));
+    for (_, out) in &mut openers {
+        assert!(
+            wait_for_stdout_line(out, "OOC_STARTED"),
+            "opener did not acknowledge GO"
+        );
+    }
 
     // 5. Run 2 cleaner sweeps while 2.2.0 creator is paused and 3 same-PID openers are retrying.
     for sweep in 1..=2 {

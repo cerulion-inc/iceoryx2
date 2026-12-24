@@ -616,8 +616,10 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
                                 self.static_storage.acquire_ownership();
                             }
                         }
-                        Err(_) => {
-                            self.static_storage.acquire_ownership();
+                        Err(e) => {
+                            warn!(from origin,
+                                "Unable to acquire service lock while closing service {} ({:?}) [{:?}]. Leaving static service config untouched to avoid removing another live creator's service file.",
+                                self.static_config.name(), hash, e);
                         }
                     }
                     trace!(from origin, "close and remove service: {} ({:?})",
