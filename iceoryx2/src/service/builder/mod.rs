@@ -665,6 +665,29 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
 
         match is_service_available()? {
             None => {
+                let _service_lock =
+                    match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout(
+                        self.shared_node.config(),
+                        self.service_config.service_hash(),
+                        self.shared_node.config().global.creation_timeout,
+                    ) {
+                        Ok(guard) => guard,
+                        Err(crate::service::service_lock::ServiceLockError::Busy) => {
+                            fail!(from self, with ServiceCreateError::IsBeingCreatedByAnotherInstance,
+                                "{} since the service is being created by another instance.", msg);
+                        }
+                        Err(
+                            crate::service::service_lock::ServiceLockError::InsufficientPermissions,
+                        ) => {
+                            fail!(from self, with ServiceCreateError::InsufficientPermissions,
+                                "{} since the static service information could not be created due to insufficient permissions.", msg);
+                        }
+                        Err(crate::service::service_lock::ServiceLockError::InternalError) => {
+                            fail!(from self, with ServiceCreateError::InternalFailure,
+                                "{} since the static service information could not be created due to an internal failure.", msg);
+                        }
+                    };
+
                 prepare_service_config(&mut service_config)?;
                 service_config.attributes = attributes.0.clone();
 
