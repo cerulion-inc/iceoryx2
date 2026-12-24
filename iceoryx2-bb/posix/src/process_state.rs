@@ -1016,19 +1016,23 @@ impl ProcessMonitor {
         };
 
         if let Some(context_file) = Self::open_file(self, &self.context_path, AccessMode::Read)? {
-            let other_process_id: UniqueProcessId = match context_file.read_val() {
-                Ok(v) => v,
-                Err(e) => {
-                    fail!(from self, with ProcessMonitorStateError::FailedToAcquireUniqueProcessIdFromContextFile,
-                              "{msg} since the unique process id contained in the owner lock file could not be read. [{e:?}]");
-                }
+            let is_empty = match context_file.metadata() {
+                Ok(metadata) => metadata.size() == 0,
+                Err(_) => false,
             };
+            if !is_empty {
+                let other_process_id: UniqueProcessId = match context_file.read_val() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fail!(from self, with ProcessMonitorStateError::FailedToAcquireUniqueProcessIdFromContextFile,
+                                  "{msg} since the unique process id contained in the owner lock file could not be read. [{e:?}]");
+                    }
+                };
 
-            if my_process_id == other_process_id {
-                return Ok(ProcessState::Alive);
+                if my_process_id == other_process_id {
+                    return Ok(ProcessState::Alive);
+                }
             }
-
-            other_process_id
         } else {
             return Ok(ProcessState::DoesNotExist);
         };
