@@ -1939,7 +1939,7 @@ mod ownership_recheck_tests {
             "force remove on absent service must not create missing root directory"
         );
 
-        // Case 2: existing read-only services dir (0o500) -> returns Ok(None) and creates no .service_locks.
+        // Case 2: existing read-only services dir (0o500) -> returns Ok(None) and creates no files.
         let ro_root = std::env::temp_dir().join(format!("iox2_force_rm_ro_{pid}"));
         let _ = std::fs::remove_dir_all(&ro_root);
         let ro_services = ro_root.join("services");
@@ -1956,9 +1956,12 @@ mod ownership_recheck_tests {
             internal::try_acquire_force_remove_lock::<ipc::Service>("test", "msg", &hash, &cfg_ro)
                 .expect("absent service in read-only services dir must succeed");
         assert!(lock_ro.is_none());
-        assert!(
-            !ro_services.join(".service_locks").exists(),
-            "force remove on absent service must not create .service_locks"
+        assert_eq!(
+            std::fs::read_dir(&ro_services)
+                .expect("read ro_services")
+                .count(),
+            0,
+            "force remove on absent service must not create any lock files or directories"
         );
 
         let _ = std::fs::set_permissions(&ro_services, Permissions::from_mode(0o700));

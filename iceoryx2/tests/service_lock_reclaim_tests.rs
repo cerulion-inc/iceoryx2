@@ -22,8 +22,8 @@ use iceoryx2::service::builder::publish_subscribe::{
 use iceoryx2::service::messaging_pattern::MessagingPattern;
 use iceoryx2::service::service_hash::ServiceHash;
 use iceoryx2_bb_concurrency::atomic::{AtomicUsize, Ordering};
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Barrier};
@@ -63,10 +63,6 @@ impl ReclaimTestEnv {
 
     fn services_dir(&self) -> PathBuf {
         self.root.join("services")
-    }
-
-    fn locks_dir(&self) -> PathBuf {
-        self.services_dir().join(".service_locks")
     }
 
     fn sha256_hex(data: &[u8]) -> String {
@@ -141,40 +137,32 @@ impl ReclaimTestEnv {
         out
     }
 
-    fn sharded_lock_path(locks_dir: &Path, static_name: &[u8]) -> PathBuf {
+    fn direct_lock_path(services_dir: &Path, static_name: &[u8]) -> PathBuf {
         let hex = Self::sha256_hex(static_name);
-        locks_dir
-            .join(&hex[..1])
-            .join(format!("{hex}.service_lock"))
+        services_dir.join(format!(".service_lock.{hex}"))
     }
 
     fn write_orphan_lock(&self, static_name: &str) -> PathBuf {
-        let p = Self::sharded_lock_path(&self.locks_dir(), static_name.as_bytes());
-        fs::create_dir_all(p.parent().expect("bucket parent")).expect("mkdir bucket");
-        fs::write(&p, static_name.as_bytes()).expect("write orphan lock");
+        let p = Self::direct_lock_path(&self.services_dir(), static_name.as_bytes());
+        fs::create_dir_all(self.services_dir()).expect("mkdir services");
+        fs::write(&p, b"").expect("write orphan lock");
         p
     }
 
     fn lock_files(&self) -> Vec<PathBuf> {
-        let Ok(buckets) = fs::read_dir(self.locks_dir()) else {
+        let Ok(entries) = fs::read_dir(self.services_dir()) else {
             return Vec::new();
         };
-        let mut files = Vec::new();
-        for bucket in buckets.flatten() {
-            if let Ok(entries) = fs::read_dir(bucket.path()) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.file_name()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.ends_with(".service_lock"))
-                        .unwrap_or(false)
-                    {
-                        files.push(p);
-                    }
-                }
-            }
-        }
-        files
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.starts_with(".service_lock."))
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     fn service_files(&self) -> Vec<PathBuf> {
@@ -195,7 +183,7 @@ impl ReclaimTestEnv {
 
     fn lock_path_for_hash(&self, hash: &ServiceHash) -> PathBuf {
         let static_name = format!("{}{}.service", self.prefix, hash.as_str());
-        Self::sharded_lock_path(&self.locks_dir(), static_name.as_bytes())
+        Self::direct_lock_path(&self.services_dir(), static_name.as_bytes())
     }
 
     fn service_path_for_hash(&self, hash: &ServiceHash) -> PathBuf {
@@ -284,10 +272,7 @@ fn dead_node_helper_entrypoint() {
     let services_dir = root.join("services");
     let static_name = format!("{prefix}{}.service", hash.as_str());
     let service_path = services_dir.join(&static_name);
-    let lock_path = ReclaimTestEnv::sharded_lock_path(
-        &services_dir.join(".service_locks"),
-        static_name.as_bytes(),
-    );
+    let lock_path = ReclaimTestEnv::direct_lock_path(&services_dir, static_name.as_bytes());
 
     match mode.as_str() {
         "create_and_die" => {
@@ -492,167 +477,132 @@ fn failed_creation_reclaims_service_lock_when_no_service_exists() {
 }
 
 #[test]
-fn orphan_lock_sweep_via_dead_node_cleanup_respects_live_busy_and_symlink_locks() {
-    let env = ReclaimTestEnv::new("orphan_dead_cleanup");
-    let live_node = NodeBuilder::new()
+fn open_and_create_reclaim_orphan_lock_for_that_service_only() {
+    let env = ReclaimTestEnv::new("open_create_reclaim");
+    let node = NodeBuilder::new()
         .config(&env.config)
         .create::<ipc::Service>()
-        .expect("live node");
+        .expect("node");
 
-    // 1. Live service whose .service_lock MUST survive.
-    let live_svc_name: ServiceName = "reclaim/orphan/live".try_into().unwrap();
-    let live_svc = live_node
-        .service_builder(&live_svc_name)
+    let target_name: ServiceName = "reclaim/on_open/target".try_into().unwrap();
+    let target_hash = ReclaimTestEnv::hash_for(&target_name);
+    let target_static = format!("{}{}.service", env.prefix, target_hash.as_str());
+    let target_orphan = env.write_orphan_lock(&target_static);
+
+    let other_name: ServiceName = "reclaim/on_open/other".try_into().unwrap();
+    let other_hash = ReclaimTestEnv::hash_for(&other_name);
+    let other_static = format!("{}{}.service", env.prefix, other_hash.as_str());
+    let other_orphan = env.write_orphan_lock(&other_static);
+
+    // Opening the missing target service reclaims ONLY target's orphan lock.
+    let open_res = node
+        .service_builder(&target_name)
+        .publish_subscribe::<u64>()
+        .open();
+    assert!(open_res.is_err());
+    assert!(
+        !target_orphan.exists(),
+        "open() on missing service must reclaim that service's orphan lock"
+    );
+    assert!(
+        other_orphan.exists(),
+        "open() on target must not sweep other services' locks"
+    );
+
+    // Creating a service whose previous holder died leaving an orphan lock succeeds
+    // by acquiring that lock, and dropping the last owner cleans it up.
+    let svc = node
+        .service_builder(&other_name)
         .publish_subscribe::<u64>()
         .create()
-        .expect("live svc");
-    let live_hash = ReclaimTestEnv::hash_for(&live_svc_name);
-    let live_lock = env.lock_path_for_hash(&live_hash);
-    assert!(live_lock.exists());
-
-    // 2. Orphan .service_lock files with no .service file and no tags (simulating crash
-    //    between lock creation and tag creation).
-    let orphan1 = env.write_orphan_lock(&format!("{}orphan_hash_1.service", env.prefix));
-    let orphan2 = env.write_orphan_lock(&format!("{}orphan_hash_2.service", env.prefix));
-
-    // 3. Busy (held-flock) orphan .service_lock MUST NOT be unlinked.
-    let busy_static = format!("{}busy_orphan.service", env.prefix);
-    let busy_lock_path =
-        ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), busy_static.as_bytes());
-    fs::create_dir_all(busy_lock_path.parent().expect("busy bucket")).expect("mkdir busy bucket");
-    let busy_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&busy_lock_path)
-        .expect("create busy_lock");
-    busy_file.lock().expect("lock busy_lock");
-    {
-        use std::io::Write;
-        (&busy_file)
-            .write_all(busy_static.as_bytes())
-            .expect("write busy static name");
-    }
-
-    // 4. Symlink at a .service_lock path MUST NOT be unlinked and its target MUST stay untouched.
-    let victim_target = env.root.join("victim_target.txt");
-    fs::write(&victim_target, b"DO_NOT_TOUCH").expect("write victim");
-    let symlink_static = format!("{}symlink_orphan.service", env.prefix);
-    let symlink_lock =
-        ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), symlink_static.as_bytes());
-    fs::create_dir_all(symlink_lock.parent().expect("symlink bucket"))
-        .expect("mkdir symlink bucket");
-    symlink(&victim_target, &symlink_lock).expect("create symlink lock");
-
-    // 5. Spawn a dead node with NO service tags, then clean it via blocking_remove_stale_resources(Duration::ZERO).
-    env.spawn_dead_node_helper("node_only_no_tags_and_die", "reclaim/orphan/unused");
-    let cleaned = env.cleanup_all_dead_nodes_via_list();
-    assert_eq!(cleaned, 1);
-
-    // Run enough bounded bucket sweeps to cover all 16 hex buckets.
-    for _ in 0..16 {
-        let _n = NodeBuilder::new()
-            .config(&env.config)
-            .create::<ipc::Service>()
-            .expect("sweep node");
-    }
-
-    assert!(!orphan1.exists(), "orphan1 should be reclaimed");
-    assert!(!orphan2.exists(), "orphan2 should be reclaimed");
-    assert!(live_lock.exists(), "live service lock must survive");
-    assert!(busy_lock_path.exists(), "busy lock must survive");
-    assert!(
-        fs::symlink_metadata(&symlink_lock).is_ok(),
-        "symlink lock must not be unlinked"
-    );
-    assert_eq!(
-        fs::read(&victim_target).expect("read victim"),
-        b"DO_NOT_TOUCH",
-        "symlink target must be untouched"
-    );
-
-    // Release busy lock and clean up remaining files.
-    busy_file.unlock().expect("unlock busy");
-    drop(busy_file);
-    let _ = fs::remove_file(&symlink_lock);
-    drop(live_svc);
-    // Subsequent node creations sweep the now-unlocked busy_lock_path too.
-    for _ in 0..16 {
-        let _node2 = NodeBuilder::new()
-            .config(&env.config)
-            .create::<ipc::Service>()
-            .expect("node2");
-        if env.lock_files().is_empty() {
-            break;
-        }
-    }
-    assert_eq!(
-        env.lock_files().len(),
-        0,
-        "all regular orphan locks should be reclaimed"
-    );
+        .expect("create() must reclaim dead holder's orphan lock");
+    assert!(other_orphan.exists());
+    drop(svc);
+    assert!(!other_orphan.exists());
 }
 
 #[test]
-fn orphan_lock_sweep_on_node_creation_with_no_dead_nodes_and_is_bounded() {
-    let env = ReclaimTestEnv::new("orphan_node_create");
-    fs::create_dir_all(env.locks_dir()).expect("mkdir locks dir");
+fn shared_0777_service_dir_allows_second_identity_create_and_open() {
+    // Simulates a dev_permissions-style 0777 shared service directory without requiring
+    // setuid/root user switching: pre-creates `services/` with mode 0o777, verifies no
+    // restrictive subdirectory is created inside it, verifies the service directory stays
+    // 0o777, verifies the lock file is created directly in `services/` with the exact
+    // static_storage::file permission mode (0o666 under `dev_permissions`, 0o600 otherwise),
+    // and verifies a second node can both create a new service and open the existing service.
+    let env = ReclaimTestEnv::new("shared_0777");
+    let services_dir = env.services_dir();
+    fs::create_dir_all(&services_dir).expect("create services dir");
+    fs::set_permissions(&services_dir, fs::Permissions::from_mode(0o777))
+        .expect("chmod 0777 services dir");
 
-    // Plant 80 orphan .service_lock files in the SAME bucket (exceeds single-sweep cap of 64)
-    // with ZERO dead nodes.
-    const TOTAL_ORPHANS: usize = 80;
-    let mut planted = 0usize;
-    let mut idx = 0usize;
-    while planted < TOTAL_ORPHANS {
-        let static_name = format!("{}bounded_orphan_{idx:05}.service", env.prefix);
-        idx += 1;
-        let hex = ReclaimTestEnv::sha256_hex(static_name.as_bytes());
-        if hex.starts_with('0') {
-            env.write_orphan_lock(&static_name);
-            planted += 1;
-        }
-    }
-    assert_eq!(env.lock_files().len(), TOTAL_ORPHANS);
+    let node1 = NodeBuilder::new()
+        .config(&env.config)
+        .create::<ipc::Service>()
+        .expect("node1");
+    let svc1_name: ServiceName = "reclaim/shared_0777/svc1".try_into().unwrap();
+    let svc1_hash = ReclaimTestEnv::hash_for(&svc1_name);
+    let svc1 = node1
+        .service_builder(&svc1_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("identity 1 creates svc1");
 
-    // Sweep until bucket '0' is hit once: that single sweep must reclaim at most 64 entries.
-    let mut after_first_hit = TOTAL_ORPHANS;
-    for _ in 0..16 {
-        let _n = NodeBuilder::new()
-            .config(&env.config)
-            .create::<ipc::Service>()
-            .expect("n1");
-        let remaining = env.lock_files().len();
-        if remaining < TOTAL_ORPHANS {
-            after_first_hit = remaining;
-            break;
-        }
-    }
-    assert!(
-        after_first_hit > 0 && after_first_hit < TOTAL_ORPHANS,
-        "expected bounded sweep to reclaim at most 64 entries on first bucket hit (remaining={after_first_hit})"
-    );
-    assert!(
-        TOTAL_ORPHANS - after_first_hit <= 64,
-        "single sweep must never reclaim more than 64 entries"
-    );
-
-    // Subsequent sweeps hit bucket '0' again and reclaim the rest.
-    let mut cfg_cleanup = env.config.clone();
-    cfg_cleanup.global.node.cleanup_dead_nodes_on_creation = true;
-    for _ in 0..16 {
-        let _n2 = NodeBuilder::new()
-            .config(&cfg_cleanup)
-            .create::<ipc::Service>()
-            .expect("n2");
-        if env.lock_files().is_empty() {
-            break;
-        }
-    }
+    // 1. services_dir stays 0o777 and has NO extra lock subdirectory.
+    let dir_mode = fs::symlink_metadata(&services_dir)
+        .expect("stat services_dir")
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(
-        env.lock_files().len(),
-        0,
-        "subsequent sweeps should reclaim all remaining orphan .service_lock files"
+        dir_mode, 0o777,
+        "shared 0777 services_dir mode must be preserved"
     );
+    assert!(
+        !services_dir.join(".service_locks").exists(),
+        "no extra lock subdirectory may be created inside services_dir"
+    );
+
+    // 2. Lock file lives directly in services_dir with static_storage::file's permission mode.
+    let svc1_lock = env.lock_path_for_hash(&svc1_hash);
+    assert!(svc1_lock.exists());
+    assert_eq!(svc1_lock.parent().unwrap(), services_dir.as_path());
+    let lock_mode = fs::symlink_metadata(&svc1_lock)
+        .expect("stat svc1 lock")
+        .permissions()
+        .mode()
+        & 0o777;
+    #[cfg(feature = "dev_permissions")]
+    assert_eq!(
+        lock_mode, 0o666,
+        "under dev_permissions, lock file must be 0o666 for cross-identity flock"
+    );
+    #[cfg(not(feature = "dev_permissions"))]
+    assert_eq!(
+        lock_mode, 0o600,
+        "without dev_permissions, lock file must match static_storage::file INIT_PERMISSIONS (0o600)"
+    );
+
+    // 3. Second node opens svc1 and creates svc2 in the same shared 0777 directory.
+    let node2 = NodeBuilder::new()
+        .config(&env.config)
+        .create::<ipc::Service>()
+        .expect("node2");
+    let svc1_opened = node2
+        .service_builder(&svc1_name)
+        .publish_subscribe::<u64>()
+        .open()
+        .expect("second identity opens svc1");
+    let svc2_name: ServiceName = "reclaim/shared_0777/svc2".try_into().unwrap();
+    let svc2 = node2
+        .service_builder(&svc2_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("second identity creates svc2");
+
+    drop(svc2);
+    drop(svc1_opened);
+    drop(svc1);
+    assert_eq!(env.lock_files().len(), 0);
 }
 
 #[test]
@@ -827,10 +777,8 @@ fn custom_root_with_spaces_prefix_and_suffix_reclaims_lock() {
         .expect("create service under custom root");
 
     let static_name = format!("pre@{pid}_{}.srv~1", hash.as_str());
-    let expected_lock = ReclaimTestEnv::sharded_lock_path(
-        &root.join("services").join(".service_locks"),
-        static_name.as_bytes(),
-    );
+    let expected_lock =
+        ReclaimTestEnv::direct_lock_path(&root.join("services"), static_name.as_bytes());
     assert!(
         expected_lock.exists(),
         "lock file must exist at {:?}",
@@ -884,8 +832,8 @@ fn configs_with_service_and_service_lock_suffixes_do_not_collide() {
     let static_b_name = format!("{}{}.service_lock", env.prefix, hash.as_str());
     let static_a = env.services_dir().join(&static_a_name);
     let static_b = env.services_dir().join(&static_b_name);
-    let lock_a = ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), static_a_name.as_bytes());
-    let lock_b = ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), static_b_name.as_bytes());
+    let lock_a = ReclaimTestEnv::direct_lock_path(&env.services_dir(), static_a_name.as_bytes());
+    let lock_b = ReclaimTestEnv::direct_lock_path(&env.services_dir(), static_b_name.as_bytes());
 
     assert!(static_a.exists(), "config A static file must exist");
     assert!(static_b.exists(), "config B static file must exist");
@@ -977,43 +925,6 @@ fn dead_node_cleanup_preserves_retry_record_when_static_config_read_fails() {
     assert_eq!(cleaned, 1);
     assert!(!service_path.exists());
     assert_eq!(env.lock_files().len(), 0);
-}
-
-#[test]
-fn orphan_sweep_advances_past_512_non_deletable_entries_on_repeated_node_creates() {
-    let env = ReclaimTestEnv::new("cursor_over_512");
-    fs::create_dir_all(env.locks_dir()).expect("mkdir locks dir");
-
-    const LIVE_COUNT: usize = 600;
-    for i in 0..LIVE_COUNT {
-        let static_name = format!("{}live_entry_{i:04}.service", env.prefix);
-        fs::write(env.services_dir().join(&static_name), b"live").expect("write live service");
-        env.write_orphan_lock(&static_name);
-    }
-
-    let mut orphans = Vec::new();
-    for i in 0..32 {
-        let static_name = format!("{}late_orphan_{i:03}.service", env.prefix);
-        orphans.push(env.write_orphan_lock(&static_name));
-    }
-
-    for _ in 0..16 {
-        let _n = NodeBuilder::new()
-            .config(&env.config)
-            .create::<ipc::Service>()
-            .expect("create node to trigger bounded bucket sweep");
-        if orphans.iter().all(|p| !p.exists()) {
-            break;
-        }
-    }
-    for orphan in &orphans {
-        assert!(
-            !orphan.exists(),
-            "repeated bounded sharded sweeps must reach all buckets past >512 live entries and reclaim {:?}",
-            orphan
-        );
-    }
-    assert_eq!(env.lock_files().len(), LIVE_COUNT);
 }
 
 #[test]

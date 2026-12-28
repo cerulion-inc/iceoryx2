@@ -70,14 +70,21 @@ const INIT_PERMISSIONS: Permission = Permission::OWNER_READ_WRITE;
 const FINAL_PERMISSIONS: Permission = Permission::OWNER_READ;
 
 #[cfg(not(feature = "dev_permissions"))]
-const DIR_PERMISSIONS: Permission = Permission::OWNER_ALL.const_bitor(Permission::GROUP_READ_EXEC);
+pub const DIR_PERMISSIONS: Permission =
+    Permission::OWNER_ALL.const_bitor(Permission::GROUP_READ_EXEC);
+#[cfg(not(feature = "dev_permissions"))]
+pub const LOCK_FILE_PERMISSIONS: Permission = INIT_PERMISSIONS;
 
 #[cfg(feature = "dev_permissions")]
 const FINAL_PERMISSIONS: Permission = Permission::OWNER_READ
     .const_bitor(Permission::GROUP_READ)
     .const_bitor(Permission::OTHERS_READ);
 #[cfg(feature = "dev_permissions")]
-const DIR_PERMISSIONS: Permission = Permission::ALL;
+pub const DIR_PERMISSIONS: Permission = Permission::ALL;
+#[cfg(feature = "dev_permissions")]
+pub const LOCK_FILE_PERMISSIONS: Permission = Permission::OWNER_READ_WRITE
+    .const_bitor(Permission::GROUP_READ_WRITE)
+    .const_bitor(Permission::OTHERS_READ_WRITE);
 
 /// The custom configuration of the [`Storage`].
 #[derive(Clone, Debug)]

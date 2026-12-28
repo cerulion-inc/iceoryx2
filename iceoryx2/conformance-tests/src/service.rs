@@ -1355,36 +1355,21 @@ pub mod service {
                 .add_path_entry(&cfg.global.service.directory)
                 .is_ok()
             {
-                let hash = iceoryx2::service::service_hash::ServiceHash::new::<
-                    Sut::ServiceNameHasher,
-                >(&service_name, Factory::messaging_pattern());
-                let mut static_name = alloc::vec::Vec::new();
-                static_name.extend_from_slice(cfg.global.prefix.as_bytes());
-                static_name.extend_from_slice(hash.as_str().as_bytes());
-                static_name
-                    .extend_from_slice(cfg.global.service.static_config_storage_suffix.as_bytes());
-                let locks_root = std::path::PathBuf::from(OsStr::from_bytes(lock_dir.as_bytes()))
-                    .join(".service_locks");
-                let mut found_lock_for_service = false;
-                if let Ok(buckets) = std::fs::read_dir(&locks_root) {
-                    for bucket in buckets.flatten() {
-                        if let Ok(entries) = std::fs::read_dir(bucket.path()) {
-                            for entry in entries.flatten() {
-                                if entry
-                                    .file_name()
-                                    .to_str()
-                                    .map(|s| s.ends_with(".service_lock"))
-                                    .unwrap_or(false)
-                                    && std::fs::read(entry.path()).ok().as_deref()
-                                        == Some(static_name.as_slice())
-                                {
-                                    found_lock_for_service = true;
-                                }
-                            }
+                let services_dir = std::path::PathBuf::from(OsStr::from_bytes(lock_dir.as_bytes()));
+                let mut found_lock_file = false;
+                if let Ok(entries) = std::fs::read_dir(&services_dir) {
+                    for entry in entries.flatten() {
+                        if entry
+                            .file_name()
+                            .to_str()
+                            .map(|s| s.starts_with(".service_lock."))
+                            .unwrap_or(false)
+                        {
+                            found_lock_file = true;
                         }
                     }
                 }
-                assert_that!(found_lock_for_service, eq false);
+                assert_that!(found_lock_file, eq false);
             }
         }
 

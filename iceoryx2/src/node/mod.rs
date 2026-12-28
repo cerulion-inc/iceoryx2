@@ -742,7 +742,6 @@ impl<Service: service::Service> DeadNodeView<Service> {
         match remove_node::<Service>(*self.id(), config, true) {
             Ok(_) => {
                 drop(cleaner);
-                crate::service::service_lock::reclaim_orphan_service_locks::<Service>(config);
                 Ok(())
             }
             Err(e) => {
@@ -1127,19 +1126,13 @@ impl<Service: service::Service> SharedNodeState<Service> {
             CallbackProgression::Continue
         };
 
-        let result = match Node::<Service>::list(&self.details.config, cleanup_call) {
+        match Node::<Service>::list(&self.details.config, cleanup_call) {
             Ok(()) => cleanup_state,
             Err(e) => {
                 debug!(from origin, "Unable to perform a full scan for dead nodes since the all existing nodes could not be listed ({:?}).", e);
                 cleanup_state
             }
-        };
-        if result.cleanups == 0 {
-            crate::service::service_lock::reclaim_orphan_service_locks::<Service>(
-                &self.details.config,
-            );
         }
-        result
     }
 }
 
@@ -1761,8 +1754,6 @@ impl NodeBuilder {
 
         if config.global.node.cleanup_dead_nodes_on_creation {
             state.blocking_cleanup_dead_nodes(Duration::ZERO);
-        } else {
-            crate::service::service_lock::reclaim_orphan_service_locks::<Service>(config);
         }
 
         let new_node = Node {

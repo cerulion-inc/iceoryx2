@@ -92,8 +92,7 @@ static void check_open_create(const char *pathname, int flags) {
             fire_once("opener_pre_dynamic_open", pathname);
         } else if (strcmp(step, "closer_pre_lock") == 0 &&
                    atomic_load(&g_saw_service) != 0 &&
-                   ends_with(pathname, ".service_lock") &&
-                   strstr(pathname, "/.service_locks/") != NULL) {
+                   strstr(pathname, "/.service_lock.") != NULL) {
             fire_once("closer_pre_lock", pathname);
         }
         return;
@@ -472,23 +471,19 @@ impl TestEnv {
     }
 
     fn collect_service_lock_files(root: &Path) -> Vec<PathBuf> {
-        let locks_dir = root.join("services").join(".service_locks");
-        let Ok(buckets) = fs::read_dir(&locks_dir) else {
+        let services_dir = root.join("services");
+        let Ok(entries) = fs::read_dir(&services_dir) else {
             return Vec::new();
         };
         let mut files = Vec::new();
-        for bucket in buckets.flatten() {
-            if let Ok(entries) = fs::read_dir(bucket.path()) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.file_name()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.ends_with(".service_lock"))
-                        .unwrap_or(false)
-                    {
-                        files.push(p);
-                    }
-                }
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.starts_with(".service_lock."))
+                .unwrap_or(false)
+            {
+                files.push(p);
             }
         }
         files
@@ -501,10 +496,7 @@ impl TestEnv {
     ) -> PathBuf {
         let static_name = format!("{prefix}{}.service", hash.as_str());
         let hex = Self::sha256_hex(static_name.as_bytes());
-        root.join("services")
-            .join(".service_locks")
-            .join(&hex[..1])
-            .join(format!("{hex}.service_lock"))
+        root.join("services").join(format!(".service_lock.{hex}"))
     }
 
     fn service_lock_path(&self) -> PathBuf {

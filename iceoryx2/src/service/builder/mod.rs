@@ -556,6 +556,10 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                     return Err(e.into());
                 }
                 Ok(None) => {
+                    crate::service::service_lock::try_reclaim_orphan_lock_for_service::<ServiceType>(
+                        self.shared_node.config(),
+                        self.service_config.service_hash(),
+                    );
                     fail!(from self, with ServiceOpenError::DoesNotExist.into(),
                         "{} since the service does not exist.", msg);
                 }
