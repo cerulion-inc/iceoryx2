@@ -385,24 +385,13 @@ impl TestEnv {
         cfg
     }
 
-    fn service_lock_shard(hash: &iceoryx2::service::service_hash::ServiceHash) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in hash.as_str().as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h % 64
-    }
-
     fn service_lock_path_for(
         root: &Path,
         prefix: &str,
         hash: &iceoryx2::service::service_hash::ServiceHash,
     ) -> PathBuf {
-        root.join("services").join(format!(
-            "{prefix}shard_{:02x}.service_lock",
-            Self::service_lock_shard(hash)
-        ))
+        root.join("services")
+            .join(format!("{prefix}{}.service_lock", hash.as_str()))
     }
 
     fn service_lock_path(&self) -> PathBuf {
@@ -2260,17 +2249,7 @@ fn one_busy_topic_does_not_block_other_topics_of_same_dead_node() {
     let hash1 = iceoryx2::service::service_hash::ServiceHash::new::<
         <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
     >(&svc1_name, MessagingPattern::PublishSubscribe);
-    let shard1 = TestEnv::service_lock_shard(&hash1);
-    let svc2 = (0u32..)
-        .map(|i| format!("{}_second_{i}", env.service_name))
-        .find(|cand| {
-            let name: ServiceName = cand.as_str().try_into().expect("svc2 name");
-            let h = iceoryx2::service::service_hash::ServiceHash::new::<
-                <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
-            >(&name, MessagingPattern::PublishSubscribe);
-            TestEnv::service_lock_shard(&h) != shard1
-        })
-        .expect("distinct shard for svc2");
+    let svc2 = format!("{}_second", env.service_name);
 
     // 1. Dead node creates two topics and is SIGKILLed.
     let exe = std::env::current_exe().expect("current_exe");
@@ -3294,8 +3273,8 @@ fn local_services_do_not_create_filesystem_lock_files() {
 }
 
 #[test]
-fn service_lock_files_are_bounded_and_have_restricted_permissions() {
-    let env = TestEnv::new("bounded_lock_pool");
+fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
+    let env = TestEnv::new("per_topic_lock_files");
     let cfg = TestEnv::build_config(env.root.to_str().unwrap(), &env.prefix, false);
 
     let node = NodeBuilder::new()
@@ -3303,14 +3282,15 @@ fn service_lock_files_are_bounded_and_have_restricted_permissions() {
         .create::<ipc::Service>()
         .expect("create node");
 
-    for i in 0..100u32 {
-        let name_str = format!("{}_transient_{i}", env.service_name);
+    const NUM_TOPICS: usize = 10;
+    for i in 0..NUM_TOPICS {
+        let name_str = format!("{}_topic_{i}", env.service_name);
         let svc_name: ServiceName = name_str.as_str().try_into().expect("svc name");
         let svc = node
             .service_builder(&svc_name)
             .publish_subscribe::<u64>()
             .create()
-            .expect("create transient service");
+            .expect("create service");
         drop(svc);
     }
 
@@ -3331,10 +3311,10 @@ fn service_lock_files_are_bounded_and_have_restricted_permissions() {
         })
         .collect();
 
-    assert!(!lock_files.is_empty(), "expected at least 1 .service_lock");
-    assert!(
-        lock_files.len() <= 64,
-        "expected bounded lock pool (<= 64 files), got {}",
+    assert_eq!(
+        lock_files.len(),
+        NUM_TOPICS,
+        "expected one persistent .service_lock per topic, got {}",
         lock_files.len()
     );
     for lock_path in &lock_files {
@@ -3362,7 +3342,7 @@ fn dead_node_preserved_when_service_lock_open_fails() {
     let _ = dead.wait();
     assert_eq!(env.service_files().len(), 1, "expected 1 .service file");
 
-    // 2. Replace the shard .service_lock file with a directory so opening the lock fails with InternalError.
+    // 2. Replace the topic .service_lock file with a directory so opening the lock fails with InternalError.
     let lock_path = env.service_lock_path();
     if lock_path.exists() {
         fs::remove_file(&lock_path).expect("remove existing lock file");

@@ -69,7 +69,7 @@ static int fd_path(int fd, char *buf, size_t len) {
 
 static void maybe_fire_before_final_chmod(const char *path, mode_t m) {
     if (!path || !match_prefix(path)) return;
-    if ((m & 0777) != 0400) return;
+    if ((m & 0777) != 0400 && (m & 0777) != 0444) return;
     const char *suffix = getenv("IOX2_UT_SHIM_SUFFIX");
     const char *action = getenv("IOX2_UT_SHIM_ACTION");
     if (!suffix || !action) return;

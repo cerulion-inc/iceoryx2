@@ -10,14 +10,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Sharded advisory file lock coordinating service creation, last-owner close,
+//! Per-service advisory file lock coordinating service creation, last-owner close,
 //! and dead-node cleanup for filesystem-backed IPC services.
 //!
-//! Service hashes map deterministically onto a fixed pool of 64 lock files
-//! (`*shard_XX.service_lock`), bounding inode usage regardless of how
-//! many distinct or transient service names are created. Lock files are
-//! intentionally never deleted: unlinking a lock file while processes may still
-//! open it by path would split locking across distinct inodes.
+//! Lock files (`*.service_lock`) are intentionally never deleted: unlinking a lock file
+//! while processes may still open it by path would split locking across distinct inodes.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(feature = "std", unix)), allow(dead_code))]
@@ -39,8 +36,6 @@ mod imp {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::time::Instant;
-
-    const NUM_LOCK_SHARDS: u64 = 64;
 
     #[cfg(not(feature = "dev_permissions"))]
     const SERVICE_DIR_PERMISSIONS: Permission =
@@ -69,22 +64,13 @@ mod imp {
         }
     }
 
-    fn lock_shard(service_hash: &ServiceHash) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in service_hash.as_str().as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h % NUM_LOCK_SHARDS
-    }
-
     fn lock_file_path(config: &Config, service_hash: &ServiceHash) -> PathBuf {
         let mut dir = PathBuf::from(config.global.root_path().to_string());
         dir.push(config.global.service.directory.to_string());
         dir.push(format!(
-            "{}shard_{:02x}.service_lock",
+            "{}{}.service_lock",
             config.global.prefix,
-            lock_shard(service_hash)
+            service_hash.as_str()
         ));
         dir
     }

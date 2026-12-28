@@ -450,34 +450,32 @@ pub struct ServiceDetails<S: Service> {
 
 #[derive(Debug)]
 pub(crate) struct ServiceTagDropGuard<S: Service> {
-    shared_node: SharedNode<S>,
+    shared_node: Option<SharedNode<S>>,
     service_hash: ServiceHash,
-    armed: bool,
 }
 
 impl<S: Service> ServiceTagDropGuard<S> {
-    fn new(shared_node: SharedNode<S>, service_hash: ServiceHash) -> Self {
+    fn new(service_hash: ServiceHash) -> Self {
         Self {
-            shared_node,
+            shared_node: None,
             service_hash,
-            armed: false,
         }
     }
 
-    fn arm(&mut self) {
-        self.armed = true;
+    fn arm(&mut self, shared_node: SharedNode<S>) {
+        self.shared_node = Some(shared_node);
     }
 }
 
 impl<S: Service> Drop for ServiceTagDropGuard<S> {
     fn drop(&mut self) {
-        if !self.armed {
+        let Some(shared_node) = self.shared_node.as_ref() else {
             return;
-        }
+        };
         let origin = "ServiceState::drop()";
-        let node_id = *self.shared_node.id();
-        let config = self.shared_node.config();
-        self.shared_node
+        let node_id = *shared_node.id();
+        let config = shared_node.config();
+        shared_node
             .registered_services()
             .remove_tag_if_unregistered(&self.service_hash, || {
                 if let Err(e) = remove_service_tag::<S>(&node_id, &self.service_hash, config) {
@@ -566,8 +564,7 @@ impl<S: Service, R: ServiceResource> ServiceState<S, R> {
         static_storage: S::StaticStorage,
         additional_resource: R,
     ) -> Self {
-        let service_tag_guard =
-            ServiceTagDropGuard::new(shared_node.clone(), *static_config.service_hash());
+        let service_tag_guard = ServiceTagDropGuard::new(*static_config.service_hash());
         let new_self = Self {
             dynamic_storage,
             additional_resource,
@@ -587,50 +584,17 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
     fn drop(&mut self) {
         let origin = "ServiceState::drop()";
         let hash = self.static_config.service_hash();
-        let mut arm_tag_removal = false;
+        let mut removed_last_local_ref = false;
+        let mut no_more_owners = false;
         self.shared_node.registered_services().remove(hash, |handle| {
-            let mut defer_cleanup = false;
+            removed_last_local_ref = true;
             match self.dynamic_storage.get().deregister_node_id(handle) {
                 Ok(DeregisterNodeState::HasOwners) => {
                     trace!(from origin, "close service: {} ({:?})",
                             self.static_config.name(), hash);
                 }
                 Ok(DeregisterNodeState::NoMoreOwners) => {
-                    self.dynamic_storage.acquire_ownership();
-                    self.additional_resource.acquire_ownership();
-                    let config = self.shared_node.config();
-                    match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
-                        config,
-                        hash,
-                        config.global.creation_timeout,
-                    ) {
-                        Ok(guard) => {
-                            self.service_lock = Some(guard);
-                            let still_ours = matches!(
-                                read_static_service_config::<S>(config, hash),
-                                Ok(Some(ref current))
-                                    if current.unique_service_id()
-                                        == self.static_config.unique_service_id()
-                            );
-                            if still_ours {
-                                self.static_storage.acquire_ownership();
-                            }
-                        }
-                        Err(e) => {
-                            let still_ours = matches!(
-                                read_static_service_config::<S>(config, hash),
-                                Ok(Some(ref current))
-                                    if current.unique_service_id()
-                                        == self.static_config.unique_service_id()
-                            );
-                            if still_ours {
-                                defer_cleanup = true;
-                            }
-                            warn!(from origin,
-                                "Unable to acquire service lock while closing service {} ({:?}) [{:?}]. Leaving static service config untouched to avoid removing another live creator's service file.",
-                                self.static_config.name(), hash, e);
-                        }
-                    }
+                    no_more_owners = true;
                     trace!(from origin, "close and remove service: {} ({:?})",
                             self.static_config.name(), hash);
                 }
@@ -639,18 +603,56 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
                         "Unable to deregister node {} from service. This could indicate a corrupted system! [{e:?}]", self.shared_node.id())
                 }
             }
-
-            // Tag removal runs via service_tag_guard after dynamic_storage, additional_resource,
-            // and static_storage have been dropped and unlinked. If our own .service file could
-            // not be removed due to lock contention, keep the tag so node shutdown or dead-node
-            // cleanup can still reclaim it.
-            if !defer_cleanup {
-                arm_tag_removal = true;
-            }
-            defer_cleanup
         });
+
+        let mut arm_tag_removal = removed_last_local_ref;
+        if no_more_owners {
+            self.dynamic_storage.acquire_ownership();
+            self.additional_resource.acquire_ownership();
+            let config = self.shared_node.config();
+            match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
+                config,
+                hash,
+                config.global.creation_timeout,
+            ) {
+                Ok(guard) => {
+                    self.service_lock = Some(guard);
+                    let still_ours = matches!(
+                        read_static_service_config::<S>(config, hash),
+                        Ok(Some(ref current))
+                            if current.unique_service_id()
+                                == self.static_config.unique_service_id()
+                    );
+                    if still_ours {
+                        self.static_storage.acquire_ownership();
+                    }
+                }
+                Err(e) => {
+                    let still_ours = matches!(
+                        read_static_service_config::<S>(config, hash),
+                        Ok(Some(ref current))
+                            if current.unique_service_id()
+                                == self.static_config.unique_service_id()
+                    );
+                    if still_ours {
+                        self.shared_node
+                            .registered_services()
+                            .mark_deferred_cleanup(hash);
+                        arm_tag_removal = false;
+                    }
+                    warn!(from origin,
+                        "Unable to acquire service lock while closing service {} ({:?}) [{:?}]. Leaving static service config untouched to avoid removing another live creator's service file.",
+                        self.static_config.name(), hash, e);
+                }
+            }
+        }
+
+        // Tag removal runs via service_tag_guard after dynamic_storage, additional_resource,
+        // and static_storage have been dropped and unlinked. If our own .service file could
+        // not be removed due to lock contention, keep the tag so node shutdown or dead-node
+        // cleanup can still reclaim it.
         if arm_tag_removal {
-            self.service_tag_guard.arm();
+            self.service_tag_guard.arm(self.shared_node.clone());
         }
     }
 }
@@ -743,7 +745,7 @@ pub mod internal {
     pub trait ServiceInternal<S: Service> {
         #[doc(hidden)]
         fn __internal_uses_filesystem_service_lock() -> bool {
-            false
+            true
         }
 
         /// # Safety
@@ -923,7 +925,7 @@ pub mod internal {
                         if !S::__internal_uses_filesystem_service_lock() {
                             warn!(from origin,
                                 "Skipping removal of unfinished local service {service_hash} for dead node {node_id}.");
-                            return remove_service_tag();
+                            return Ok(false);
                         }
                         let static_storage_config =
                             config_scheme::static_config_storage_config::<S>(config);
@@ -990,7 +992,7 @@ pub mod internal {
                     {
                         warn!(from origin,
                             "Skipping removal of unfinished service {service_hash} for dead node {node_id} on target without filesystem service-lock identity checks.");
-                        return remove_service_tag();
+                        return Ok(false);
                     }
                 }
                 Err(e) => {

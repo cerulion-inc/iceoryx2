@@ -1010,7 +1010,7 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
         Ok(())
     }
 
-    pub(crate) fn remove<F: FnMut(BagHandle) -> bool>(
+    pub(crate) fn remove<F: FnMut(BagHandle)>(
         &self,
         service_hash: &ServiceHash,
         mut cleanup_call: F,
@@ -1022,9 +1022,7 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             if entry.1 == 0 {
                 let handle = entry.0;
                 guard.services.remove(service_hash);
-                if cleanup_call(handle) {
-                    guard.deferred_cleanups.insert(*service_hash);
-                }
+                cleanup_call(handle);
             }
         } else {
             fatal_panic!(from "RegisteredServices::remove()",
@@ -1032,6 +1030,13 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
         }
 
         drop(guard);
+    }
+
+    pub(crate) fn mark_deferred_cleanup(&self, service_hash: &ServiceHash) {
+        let mut guard = self.mutex().lock().expect("Failed to lock mutex");
+        if !guard.services.contains_key(service_hash) {
+            guard.deferred_cleanups.insert(*service_hash);
+        }
     }
 
     pub(crate) fn remove_tag_if_unregistered<F: FnOnce()>(&self, service_hash: &ServiceHash, f: F) {
@@ -1153,7 +1158,9 @@ impl<Service: service::Service> Drop for SharedNodeState<Service> {
                     "Preserving node {:?} monitoring and service tag files so dead-node cleanup can reclaim an orphaned static service file once the service lock is released.",
                     self.id);
                 self.details_storage.release_ownership();
-                core::mem::forget(self.monitoring_token.get_mut().take());
+                if let Some(token) = self.monitoring_token.get_mut().take() {
+                    token.abandon();
+                }
             } else {
                 warn!(from self, when remove_node::<Service>(self.id, config, false),
                     "Unable to remove node resources.");

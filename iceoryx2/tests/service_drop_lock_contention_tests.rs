@@ -353,6 +353,157 @@ fn service_drop_lock_timeout_across_node_drop_preserves_node_record() {
         !env.find_files_with_suffix(".node_monitor").is_empty(),
         "node monitoring record must be preserved so dead-node cleanup can reclaim .service"
     );
+
+    // Monitoring token must have been released (abandoned, not forgotten) so dead-node
+    // cleanup can reclaim the node and its orphaned .service file in the same process.
+    let mut cleaned_dead_nodes = 0usize;
+    Node::<ipc::Service>::list(&cfg, |state| {
+        if let NodeState::Dead(view) = state {
+            view.try_remove_stale_resources()
+                .expect("dead-node cleanup must reclaim node with released monitoring token");
+            cleaned_dead_nodes += 1;
+        }
+        CallbackProgression::Continue
+    })
+    .expect("list nodes");
+    assert_eq!(
+        cleaned_dead_nodes, 1,
+        "expected preserved dead node to be reclaimed"
+    );
+    assert!(
+        env.find_files_with_suffix(".service").is_empty(),
+        "orphaned .service must be removed by dead-node cleanup"
+    );
+    assert!(
+        env.find_files_with_suffix(".service_tag").is_empty(),
+        ".service_tag must be removed by dead-node cleanup"
+    );
+
+    let node2 = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc::Service>()
+        .expect("create second node");
+    let svc2 = node2
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("recreate service after dead-node cleanup");
+    drop(svc2);
+    drop(node2);
+}
+
+#[test]
+fn service_drop_waiting_on_lock_does_not_block_other_service_creation_on_same_node() {
+    let env = TempRoot::new("drop_no_mutex_inversion");
+    let cfg = env.build_config(Duration::from_millis(300));
+
+    let node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc_threadsafe::Service>()
+        .expect("create threadsafe node");
+    let svc1_name: ServiceName = env.service_name.as_str().try_into().expect("service1 name");
+    let svc2_name: ServiceName = format!("{}_other", env.service_name)
+        .as_str()
+        .try_into()
+        .expect("service2 name");
+
+    let svc1 = node
+        .service_builder(&svc1_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create svc1");
+
+    let lock_files = env.find_files_with_suffix(".service_lock");
+    assert_eq!(
+        lock_files.len(),
+        1,
+        "expected 1 .service_lock file for svc1"
+    );
+    let lock1_path = lock_files[0].clone();
+
+    let lock_held = Barrier::new(2);
+    let svc2_created = Barrier::new(2);
+    let drop_started = Barrier::new(2);
+
+    std::thread::scope(|s| {
+        let lock_held_ref = &lock_held;
+        let svc2_created_ref = &svc2_created;
+        let lock1_path_ref = &lock1_path;
+        s.spawn(move || {
+            let lock_file = File::open(lock1_path_ref).expect("open svc1 .service_lock");
+            lock_file.lock().expect("lock svc1 .service_lock");
+            lock_held_ref.wait();
+            svc2_created_ref.wait();
+            lock_file.unlock().expect("unlock svc1 .service_lock");
+        });
+
+        lock_held.wait();
+
+        let drop_started_ref = &drop_started;
+        let dropper = s.spawn(move || {
+            drop_started_ref.wait();
+            drop(svc1);
+        });
+
+        drop_started.wait();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Creating an unrelated service on the same node must not block on svc1's lock timeout.
+        let start = std::time::Instant::now();
+        let svc2 = node
+            .service_builder(&svc2_name)
+            .publish_subscribe::<u64>()
+            .create()
+            .expect("create svc2 while svc1 drop waits on its service lock");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "creating svc2 waited on registered_services mutex held by svc1 drop ({:?})",
+            start.elapsed()
+        );
+
+        svc2_created.wait();
+        dropper.join().expect("join dropper");
+        drop(svc2);
+    });
+
+    drop(node);
+}
+
+#[test]
+fn abandoned_service_does_not_keep_abandoned_node_alive() {
+    use iceoryx2_bb_elementary_traits::testing::abandonable::Abandonable;
+
+    let env = TempRoot::new("abandoned_svc_node_dead");
+    let cfg = env.build_config(Duration::from_millis(200));
+
+    let node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc::Service>()
+        .expect("create node");
+    let svc_name: ServiceName = env.service_name.as_str().try_into().expect("service name");
+    let svc = node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create service");
+
+    svc.abandon();
+    node.abandon();
+
+    let mut cleaned_dead_nodes = 0usize;
+    Node::<ipc::Service>::list(&cfg, |state| {
+        if let NodeState::Dead(view) = state {
+            view.try_remove_stale_resources()
+                .expect("dead-node cleanup must reclaim abandoned node");
+            cleaned_dead_nodes += 1;
+        }
+        CallbackProgression::Continue
+    })
+    .expect("list nodes");
+    assert_eq!(
+        cleaned_dead_nodes, 1,
+        "abandoned service must not leak a SharedNode reference keeping the node alive"
+    );
 }
 
 #[test]

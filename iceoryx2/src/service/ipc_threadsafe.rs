@@ -67,8 +67,4 @@ impl crate::service::Service for Service {
     type UniqueId = crate::unique_id_generator::unique_system_id::UniqueSystemId;
 }
 
-impl crate::service::internal::ServiceInternal<Service> for Service {
-    fn __internal_uses_filesystem_service_lock() -> bool {
-        true
-    }
-}
+impl crate::service::internal::ServiceInternal<Service> for Service {}
