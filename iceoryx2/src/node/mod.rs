@@ -149,7 +149,7 @@ use core::ptr::NonNull;
 use core::time::Duration;
 use iceoryx2_bb_concurrency::atomic::Ordering;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -685,7 +685,10 @@ impl<Service: service::Service> DeadNodeView<Service> {
             cleaner.abandon();
             return Err(NodeCleanupFailure::AnotherInstanceIsCleaningUpTheNode);
         }
-        cleanup_failure?;
+        if let Err(e) = cleanup_failure {
+            cleaner.abandon();
+            return Err(e);
+        }
 
         // remove the port tags last, after the ports have been removed from the service;
         // now, everything not belonging to a service can be removed
@@ -731,7 +734,10 @@ impl<Service: service::Service> DeadNodeView<Service> {
             }
         }
 
-        cleanup_failure?;
+        if let Err(e) = cleanup_failure {
+            cleaner.abandon();
+            return Err(e);
+        }
 
         match remove_node::<Service>(*self.id(), config, true) {
             Ok(_) => {
@@ -924,8 +930,14 @@ fn remove_node<Service: service::Service>(
 }
 
 #[derive(Debug)]
+struct RegisteredServicesState<BagHandle: BagHandleFamily> {
+    services: BTreeMap<ServiceHash, (BagHandle, u64)>,
+    deferred_cleanups: BTreeSet<ServiceHash>,
+}
+
+#[derive(Debug)]
 pub(crate) struct RegisteredServices<BagHandle: BagHandleFamily> {
-    handle: MutexHandle<BTreeMap<ServiceHash, (BagHandle, u64)>>,
+    handle: MutexHandle<RegisteredServicesState<BagHandle>>,
 }
 
 impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
@@ -938,7 +950,13 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             when MutexBuilder::new()
                 .is_interprocess_capable(false)
                 .mutex_type(MutexType::Normal)
-                .create(BTreeMap::new(), &handle),
+                .create(
+                    RegisteredServicesState {
+                        services: BTreeMap::new(),
+                        deferred_cleanups: BTreeSet::new(),
+                    },
+                    &handle,
+                ),
             "Failed to create mutex"
         );
 
@@ -964,7 +982,8 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             "Failed to lock mutex"
         );
 
-        Self::insert(&mut guard, *service_hash, handle);
+        guard.deferred_cleanups.remove(service_hash);
+        Self::insert(&mut guard.services, *service_hash, handle);
     }
 
     pub(crate) fn add_or<F: FnMut() -> Result<BagHandle, OpenDynamicStorageFailure>>(
@@ -978,31 +997,34 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             "Failed to lock mutex"
         );
 
-        match guard.get_mut(service_hash) {
+        match guard.services.get_mut(service_hash) {
             Some(entry) => {
                 entry.1 += 1;
             }
             None => {
                 let new_handle = or_callback()?;
-                Self::insert(&mut guard, *service_hash, new_handle);
+                Self::insert(&mut guard.services, *service_hash, new_handle);
             }
         };
+        guard.deferred_cleanups.remove(service_hash);
         Ok(())
     }
 
-    pub(crate) fn remove<F: FnMut(BagHandle)>(
+    pub(crate) fn remove<F: FnMut(BagHandle) -> bool>(
         &self,
         service_hash: &ServiceHash,
         mut cleanup_call: F,
     ) {
         let mut guard = self.mutex().lock().expect("Failed to lock mutex");
 
-        if let Some(entry) = guard.get_mut(service_hash) {
+        if let Some(entry) = guard.services.get_mut(service_hash) {
             entry.1 -= 1;
             if entry.1 == 0 {
                 let handle = entry.0;
-                guard.remove(service_hash);
-                cleanup_call(handle);
+                guard.services.remove(service_hash);
+                if cleanup_call(handle) {
+                    guard.deferred_cleanups.insert(*service_hash);
+                }
             }
         } else {
             fatal_panic!(from "RegisteredServices::remove()",
@@ -1012,7 +1034,23 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
         drop(guard);
     }
 
-    fn mutex(&self) -> Mutex<'_, '_, BTreeMap<ServiceHash, (BagHandle, u64)>> {
+    pub(crate) fn remove_tag_if_unregistered<F: FnOnce()>(&self, service_hash: &ServiceHash, f: F) {
+        let guard = self.mutex().lock().expect("Failed to lock mutex");
+        if !guard.services.contains_key(service_hash)
+            && !guard.deferred_cleanups.contains(service_hash)
+        {
+            f();
+        }
+    }
+
+    pub(crate) fn take_deferred_cleanups(&self) -> Vec<ServiceHash> {
+        let mut guard = self.mutex().lock().expect("Failed to lock mutex");
+        let pending: Vec<ServiceHash> = guard.deferred_cleanups.iter().copied().collect();
+        guard.deferred_cleanups.clear();
+        pending
+    }
+
+    fn mutex(&self) -> Mutex<'_, '_, RegisteredServicesState<BagHandle>> {
         // Safe - the mutex is initialized when constructing the struct and
         // not interacted with by anything else.
         unsafe { Mutex::from_handle(&self.handle) }
@@ -1094,12 +1132,32 @@ impl<Service: service::Service> Drop for SharedNodeState<Service> {
     fn drop(&mut self) {
         let config = self.details.config();
         if self.monitoring_token.get_mut().is_some() {
+            let deferred = self.registered_services.take_deferred_cleanups();
+            let mut any_deferred_failed = false;
+            for service_hash in deferred {
+                match Service::__internal_remove_node_from_service(&self.id, &service_hash, config)
+                {
+                    Ok(true) => (),
+                    Ok(false) | Err(_) => {
+                        any_deferred_failed = true;
+                    }
+                }
+            }
+
             if config.global.node.cleanup_dead_nodes_on_destruction {
                 self.blocking_cleanup_dead_nodes(Duration::ZERO);
             }
 
-            warn!(from self, when remove_node::<Service>(self.id, config, false),
-                "Unable to remove node resources.");
+            if any_deferred_failed {
+                warn!(from self,
+                    "Preserving node {:?} monitoring and service tag files so dead-node cleanup can reclaim an orphaned static service file once the service lock is released.",
+                    self.id);
+                self.details_storage.release_ownership();
+                core::mem::forget(self.monitoring_token.get_mut().take());
+            } else {
+                warn!(from self, when remove_node::<Service>(self.id, config, false),
+                    "Unable to remove node resources.");
+            }
         }
 
         trace!(from self, "removed");

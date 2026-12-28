@@ -622,6 +622,12 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
 
                     if let Some(service_tag) = service_tag {
                         service_tag.release_ownership();
+                    } else if let Ok(Some(recreated_tag)) = self.shared_node.create_service_tag(
+                        self,
+                        msg,
+                        self.service_config.service_hash(),
+                    ) {
+                        recreated_tag.release_ownership();
                     }
 
                     return Ok(service::ServiceState::new(
@@ -666,7 +672,9 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
         match is_service_available()? {
             None => {
                 let _service_lock =
-                    match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout(
+                    match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<
+                        ServiceType,
+                    >(
                         self.shared_node.config(),
                         self.service_config.service_hash(),
                         self.shared_node.config().global.creation_timeout,
@@ -790,6 +798,12 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                 unlocked_static_details.release_ownership();
                 if let Some(service_tag) = service_tag {
                     service_tag.release_ownership();
+                } else if let Ok(Some(recreated_tag)) = self.shared_node.create_service_tag(
+                    self,
+                    msg,
+                    self.service_config.service_hash(),
+                ) {
+                    recreated_tag.release_ownership();
                 }
                 dynamic_config.release_ownership();
                 release_service_resource_ownership(&resource);

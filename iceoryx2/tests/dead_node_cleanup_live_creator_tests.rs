@@ -244,7 +244,7 @@ int fchmod(int fd, mode_t m) {
     const char *step = getenv("IOX2_SHIM_STEP");
     char path[512];
     if (fd_path(fd, path, sizeof(path)) && match_prefix(path)) {
-        if ((m & 0777) == 0400 && ends_with(path, ".service")) {
+        if (((m & 0777) == 0400 || (m & 0777) == 0444) && ends_with(path, ".service")) {
             if (step && strcmp(step, "service_0600") == 0) {
                 fire_once("service_0600", path);
             }
@@ -252,7 +252,7 @@ int fchmod(int fd, mode_t m) {
             atomic_store(&g_saw_service, 1);
             return rc;
         }
-        if ((m & 0777) == 0600 &&
+        if (((m & 0777) == 0600 || (m & 0777) == 0666) &&
             atomic_load(&g_saw_service) != 0 &&
             ends_with(path, ".dynamic")) {
             if (step && strcmp(step, "dyn_0200_sized") == 0) {
@@ -268,7 +268,7 @@ int chmod(const char *pathname, mode_t m) {
     if (!real_fn) real_fn = dlsym(RTLD_NEXT, "chmod");
     const char *step = getenv("IOX2_SHIM_STEP");
     if (pathname && match_prefix(pathname)) {
-        if ((m & 0777) == 0400 && ends_with(pathname, ".service")) {
+        if (((m & 0777) == 0400 || (m & 0777) == 0444) && ends_with(pathname, ".service")) {
             if (step && strcmp(step, "service_0600") == 0) {
                 fire_once("service_0600", pathname);
             }
@@ -276,7 +276,7 @@ int chmod(const char *pathname, mode_t m) {
             atomic_store(&g_saw_service, 1);
             return rc;
         }
-        if ((m & 0777) == 0600 &&
+        if (((m & 0777) == 0600 || (m & 0777) == 0666) &&
             atomic_load(&g_saw_service) != 0 &&
             ends_with(pathname, ".dynamic")) {
             if (step && strcmp(step, "dyn_0200_sized") == 0) {
@@ -385,14 +385,32 @@ impl TestEnv {
         cfg
     }
 
+    fn service_lock_shard(hash: &iceoryx2::service::service_hash::ServiceHash) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in hash.as_str().as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h % 64
+    }
+
+    fn service_lock_path_for(
+        root: &Path,
+        prefix: &str,
+        hash: &iceoryx2::service::service_hash::ServiceHash,
+    ) -> PathBuf {
+        root.join("services").join(format!(
+            "{prefix}shard_{:02x}.service_lock",
+            Self::service_lock_shard(hash)
+        ))
+    }
+
     fn service_lock_path(&self) -> PathBuf {
         let svc_name: ServiceName = self.service_name.as_str().try_into().expect("svc name");
         let hash = iceoryx2::service::service_hash::ServiceHash::new::<
             <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
         >(&svc_name, MessagingPattern::PublishSubscribe);
-        self.root
-            .join("services")
-            .join(format!("{}{}.service_lock", self.prefix, hash.as_str()))
+        Self::service_lock_path_for(&self.root, &self.prefix, &hash)
     }
 
     fn spawn_role_with_timeout(
@@ -594,7 +612,7 @@ fn dev_minor(dev: u64) -> u64 {
     (dev & 0xff) | ((dev >> 12) & !0xff)
 }
 
-fn detect_pidns_unshare_args() -> Vec<&'static str> {
+fn detect_pidns_unshare_args() -> Option<Vec<&'static str>> {
     let candidates: [&[&str]; 2] = [
         &["--user", "--map-root-user", "--pid", "--fork"],
         &["--pid", "--fork"],
@@ -607,12 +625,10 @@ fn detect_pidns_unshare_args() -> Vec<&'static str> {
             && out.status.success()
             && String::from_utf8_lossy(&out.stdout).trim() == "2"
         {
-            return args.to_vec();
+            return Some(args.to_vec());
         }
     }
-    panic!(
-        "PID namespaces are unavailable via unshare (tried user+pid and pid-only); cannot run same-PID test"
-    );
+    None
 }
 
 fn wait_until_lock_held(lock_path: &Path, timeout: Duration) -> bool {
@@ -2188,7 +2204,7 @@ fn symlink_and_dir_lock_files_are_refused_and_target_untouched() {
         let hash = iceoryx2::service::service_hash::ServiceHash::new::<
             <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
         >(&svc_name, MessagingPattern::PublishSubscribe);
-        let lock_path = services_dir.join(format!("{}{}.service_lock", env.prefix, hash.as_str()));
+        let lock_path = TestEnv::service_lock_path_for(&env.root, &env.prefix, &hash);
         let target_path = env.root.join("victim_target.txt");
 
         match case {
@@ -2240,7 +2256,21 @@ fn symlink_and_dir_lock_files_are_refused_and_target_untouched() {
 #[test]
 fn one_busy_topic_does_not_block_other_topics_of_same_dead_node() {
     let env = TestEnv::new("one_busy_topic");
-    let svc2 = format!("{}_second", env.service_name);
+    let svc1_name: ServiceName = env.service_name.as_str().try_into().expect("svc1 name");
+    let hash1 = iceoryx2::service::service_hash::ServiceHash::new::<
+        <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
+    >(&svc1_name, MessagingPattern::PublishSubscribe);
+    let shard1 = TestEnv::service_lock_shard(&hash1);
+    let svc2 = (0u32..)
+        .map(|i| format!("{}_second_{i}", env.service_name))
+        .find(|cand| {
+            let name: ServiceName = cand.as_str().try_into().expect("svc2 name");
+            let h = iceoryx2::service::service_hash::ServiceHash::new::<
+                <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
+            >(&name, MessagingPattern::PublishSubscribe);
+            TestEnv::service_lock_shard(&h) != shard1
+        })
+        .expect("distinct shard for svc2");
 
     // 1. Dead node creates two topics and is SIGKILLed.
     let exe = std::env::current_exe().expect("current_exe");
@@ -2264,14 +2294,7 @@ fn one_busy_topic_does_not_block_other_topics_of_same_dead_node() {
     assert_eq!(env.service_files().len(), 2, "expected 2 .service files");
 
     // 2. Lock topic 1's .service_lock from another process.
-    let svc1_name: ServiceName = env.service_name.as_str().try_into().expect("svc1 name");
-    let hash1 = iceoryx2::service::service_hash::ServiceHash::new::<
-        <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
-    >(&svc1_name, MessagingPattern::PublishSubscribe);
-    let lock1 =
-        env.root
-            .join("services")
-            .join(format!("{}{}.service_lock", env.prefix, hash1.as_str()));
+    let lock1 = TestEnv::service_lock_path_for(&env.root, &env.prefix, &hash1);
 
     let mut holder = Command::new(&exe)
         .args(["--exact", "child_role_entrypoint", "--nocapture"])
@@ -2407,9 +2430,14 @@ fn services_directory_permissions_stay_0750_on_empty_root() {
         .permissions()
         .mode()
         & 0o777;
+    #[cfg(not(feature = "dev_permissions"))]
+    const EXPECTED_SERVICES_DIR_MODE: u32 = 0o750;
+    #[cfg(feature = "dev_permissions")]
+    const EXPECTED_SERVICES_DIR_MODE: u32 = 0o777;
+
     assert_eq!(
-        mode, 0o750,
-        "services directory mode changed from 0750 to {mode:#o}"
+        mode, EXPECTED_SERVICES_DIR_MODE,
+        "services directory mode changed from {EXPECTED_SERVICES_DIR_MODE:#o} to {mode:#o}"
     );
 }
 
@@ -2697,7 +2725,10 @@ fn same_pid_5b_missing_dynamic_3_older_openers_recovers() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
-    let unshare_args = detect_pidns_unshare_args();
+    let Some(unshare_args) = detect_pidns_unshare_args() else {
+        eprintln!("skipping same-PID test: PID namespaces are unavailable via unshare");
+        return;
+    };
     let env = TestEnv::new(&format!("same_pid_5b_{opener_count}_openers"));
 
     // 1. Start N live openers FIRST in separate PID namespaces so all share NS_PID=2
@@ -2804,7 +2835,10 @@ fn same_pid_5b_missing_dynamic_3_older_openers_recovers() {
 
 #[test]
 fn same_pid_paused_220_creator_with_3_retrying_openers_survives() {
-    let unshare_args = detect_pidns_unshare_args();
+    let Some(unshare_args) = detect_pidns_unshare_args() else {
+        eprintln!("skipping same-PID test: PID namespaces are unavailable via unshare");
+        return;
+    };
     let env = TestEnv::new("same_pid_220_creator_3_openers");
 
     // 1. Dead node leaves a stale .service_tag on the topic.
@@ -3178,13 +3212,19 @@ fn finished_unparseable_service_file_left_untouched_by_dead_node_cleanup() {
     }
     let tag_stem = tag_stem.expect("dead node did not leave a .service_tag");
 
-    // 2. Write a finished (0400) .service file with unparseable contents.
+    #[cfg(not(feature = "dev_permissions"))]
+    const EXPECTED_FINAL_MODE: u32 = 0o400;
+    #[cfg(feature = "dev_permissions")]
+    const EXPECTED_FINAL_MODE: u32 = 0o444;
+
+    // 2. Write a finished static .service file with unparseable contents.
     let svc_dir = env.root.join("services");
     fs::create_dir_all(&svc_dir).expect("create services dir");
     let svc_path = svc_dir.join(format!("{tag_stem}.service"));
     let corrupt_bytes = b"not valid toml = = = [[[\n";
     fs::write(&svc_path, corrupt_bytes).expect("write corrupt .service");
-    fs::set_permissions(&svc_path, fs::Permissions::from_mode(0o400)).expect("chmod 0400");
+    fs::set_permissions(&svc_path, fs::Permissions::from_mode(EXPECTED_FINAL_MODE))
+        .expect("chmod final static mode");
     let _svc_hold = fs::File::open(&svc_path).expect("open corrupt .service");
     let ino_before = fs::metadata(&svc_path).expect("stat before").ino();
 
@@ -3211,9 +3251,176 @@ fn finished_unparseable_service_file_left_untouched_by_dead_node_cleanup() {
     );
     let meta_after = fs::metadata(&svc_path).expect("stat after");
     assert_eq!(meta_after.ino(), ino_before);
-    assert_eq!(meta_after.permissions().mode() & 0o777, 0o400);
+    assert_eq!(meta_after.permissions().mode() & 0o777, EXPECTED_FINAL_MODE);
     assert_eq!(
         fs::read(&svc_path).expect("read corrupt .service after"),
         corrupt_bytes
+    );
+}
+
+#[test]
+fn local_services_do_not_create_filesystem_lock_files() {
+    let env = TestEnv::new("local_no_fs_lock");
+    // Point IPC root under a regular file so any filesystem mkdir/open under it would fail.
+    let blocking_file = env.root.join("not_a_dir");
+    fs::write(&blocking_file, b"x").expect("write blocking file");
+    let impossible_root = blocking_file.join("nested_root");
+    let cfg = TestEnv::build_config(impossible_root.to_str().unwrap(), &env.prefix, false);
+
+    let local_node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<local::Service>()
+        .expect("create local node");
+    let svc_name: ServiceName = env.service_name.as_str().try_into().expect("svc name");
+    let local_svc = local_node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create local service without filesystem lock");
+    drop(local_svc);
+    drop(local_node);
+
+    let ts_node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<local_threadsafe::Service>()
+        .expect("create local_threadsafe node");
+    let ts_svc = ts_node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create local_threadsafe service without filesystem lock");
+    drop(ts_svc);
+    drop(ts_node);
+}
+
+#[test]
+fn service_lock_files_are_bounded_and_have_restricted_permissions() {
+    let env = TestEnv::new("bounded_lock_pool");
+    let cfg = TestEnv::build_config(env.root.to_str().unwrap(), &env.prefix, false);
+
+    let node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc::Service>()
+        .expect("create node");
+
+    for i in 0..100u32 {
+        let name_str = format!("{}_transient_{i}", env.service_name);
+        let svc_name: ServiceName = name_str.as_str().try_into().expect("svc name");
+        let svc = node
+            .service_builder(&svc_name)
+            .publish_subscribe::<u64>()
+            .create()
+            .expect("create transient service");
+        drop(svc);
+    }
+
+    #[cfg(not(feature = "dev_permissions"))]
+    const EXPECTED_LOCK_MODE: u32 = 0o600;
+    #[cfg(feature = "dev_permissions")]
+    const EXPECTED_LOCK_MODE: u32 = 0o666;
+
+    let lock_files: Vec<_> = fs::read_dir(env.root.join("services"))
+        .expect("read services dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.ends_with(".service_lock"))
+                .unwrap_or(false)
+        })
+        .collect();
+
+    assert!(!lock_files.is_empty(), "expected at least 1 .service_lock");
+    assert!(
+        lock_files.len() <= 64,
+        "expected bounded lock pool (<= 64 files), got {}",
+        lock_files.len()
+    );
+    for lock_path in &lock_files {
+        let mode = fs::metadata(lock_path)
+            .expect("stat lock file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode,
+            EXPECTED_LOCK_MODE,
+            "lock file {} mode was {mode:#o}, expected {EXPECTED_LOCK_MODE:#o}",
+            lock_path.display()
+        );
+    }
+    drop(node);
+}
+
+#[test]
+fn dead_node_preserved_when_service_lock_open_fails() {
+    let env = TestEnv::new("dead_node_lock_error");
+
+    // 1. Dead node creates a service and is SIGKILLed.
+    let mut dead = env.spawn_role("dead_creator", Some("service_0400_no_dyn"), Some("kill"));
+    let _ = dead.wait();
+    assert_eq!(env.service_files().len(), 1, "expected 1 .service file");
+
+    // 2. Replace the shard .service_lock file with a directory so opening the lock fails with InternalError.
+    let lock_path = env.service_lock_path();
+    if lock_path.exists() {
+        fs::remove_file(&lock_path).expect("remove existing lock file");
+    }
+    fs::create_dir(&lock_path).expect("obstruct lock path with directory");
+
+    // 3. First dead-node cleanup must fail AND preserve the dead node record for retry.
+    let cfg = TestEnv::build_config(env.root.to_str().unwrap(), &env.prefix, false);
+    let mut saw_dead = false;
+    let mut saw_err = false;
+    Node::<ipc::Service>::list(&cfg, |state| {
+        if let NodeState::Dead(view) = state {
+            saw_dead = true;
+            if view.try_remove_stale_resources().is_err() {
+                saw_err = true;
+            }
+        }
+        CallbackProgression::Continue
+    })
+    .expect("list nodes 1");
+    assert!(saw_dead, "expected dead node on first sweep");
+    assert!(
+        saw_err,
+        "expected cleanup error when lock path is obstructed"
+    );
+
+    // 4. Dead node must still be listed after the failed sweep.
+    let mut dead_after_fail = 0usize;
+    Node::<ipc::Service>::list(&cfg, |state| {
+        if matches!(state, NodeState::Dead(_)) {
+            dead_after_fail += 1;
+        }
+        CallbackProgression::Continue
+    })
+    .expect("list nodes 2");
+    assert_eq!(
+        dead_after_fail, 1,
+        "dead node monitoring record was lost after service lock open error"
+    );
+
+    // 5. Remove the obstruction; retry must clean up the dead node and its service.
+    fs::remove_dir(&lock_path).expect("remove obstructing directory");
+    let mut cleaned_on_retry = false;
+    Node::<ipc::Service>::list(&cfg, |state| {
+        if let NodeState::Dead(view) = state {
+            view.try_remove_stale_resources()
+                .expect("retry cleanup after removing obstruction");
+            cleaned_on_retry = true;
+        }
+        CallbackProgression::Continue
+    })
+    .expect("list nodes 3");
+    assert!(
+        cleaned_on_retry,
+        "expected dead node to be cleaned on retry"
+    );
+    assert!(
+        env.service_files().is_empty(),
+        "expected .service file to be removed on retry"
     );
 }

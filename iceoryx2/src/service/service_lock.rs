@@ -10,11 +10,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Per-service advisory file lock coordinating service creation, last-owner close,
-//! and dead-node cleanup.
+//! Sharded advisory file lock coordinating service creation, last-owner close,
+//! and dead-node cleanup for filesystem-backed IPC services.
 //!
-//! Lock files (`*.service_lock`) are intentionally never deleted: unlinking a lock file
-//! while processes may still open it by path would split locking across distinct inodes.
+//! Service hashes map deterministically onto a fixed pool of 64 lock files
+//! (`*shard_XX.service_lock`), bounding inode usage regardless of how
+//! many distinct or transient service names are created. Lock files are
+//! intentionally never deleted: unlinking a lock file while processes may still
+//! open it by path would split locking across distinct inodes.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(feature = "std", unix)), allow(dead_code))]
@@ -27,7 +30,7 @@ pub(crate) enum ServiceLockError {
 #[cfg(all(feature = "std", unix))]
 mod imp {
     use super::ServiceLockError;
-    use crate::{config::Config, service::service_hash::ServiceHash};
+    use crate::{config::Config, service::Service, service::service_hash::ServiceHash};
     use core::time::Duration;
     use iceoryx2_bb_posix::directory::{Directory, DirectoryCreateError};
     use iceoryx2_bb_posix::permission::Permission;
@@ -37,33 +40,51 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
+    const NUM_LOCK_SHARDS: u64 = 64;
+
     #[cfg(not(feature = "dev_permissions"))]
     const SERVICE_DIR_PERMISSIONS: Permission =
         Permission::OWNER_ALL.const_bitor(Permission::GROUP_READ_EXEC);
     #[cfg(feature = "dev_permissions")]
     const SERVICE_DIR_PERMISSIONS: Permission = Permission::ALL;
 
+    #[cfg(not(feature = "dev_permissions"))]
+    const LOCK_FILE_MODE: u32 = 0o600;
+    #[cfg(feature = "dev_permissions")]
+    const LOCK_FILE_MODE: u32 = 0o666;
+
     #[derive(Debug)]
     pub(crate) struct ServiceLockGuard {
-        file: File,
+        file: Option<File>,
         owner_pid: u32,
     }
 
     impl Drop for ServiceLockGuard {
         fn drop(&mut self) {
-            if std::process::id() == self.owner_pid {
-                let _ = self.file.unlock();
+            if let Some(ref file) = self.file
+                && std::process::id() == self.owner_pid
+            {
+                let _ = file.unlock();
             }
         }
+    }
+
+    fn lock_shard(service_hash: &ServiceHash) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in service_hash.as_str().as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h % NUM_LOCK_SHARDS
     }
 
     fn lock_file_path(config: &Config, service_hash: &ServiceHash) -> PathBuf {
         let mut dir = PathBuf::from(config.global.root_path().to_string());
         dir.push(config.global.service.directory.to_string());
         dir.push(format!(
-            "{}{}.service_lock",
+            "{}shard_{:02x}.service_lock",
             config.global.prefix,
-            service_hash.as_str()
+            lock_shard(service_hash)
         ));
         dir
     }
@@ -132,11 +153,11 @@ mod imp {
             .read(true)
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(LOCK_FILE_MODE)
             .open(path)
         {
             Ok(file) => {
-                let _ = file.set_permissions(Permissions::from_mode(0o644));
+                let _ = file.set_permissions(Permissions::from_mode(LOCK_FILE_MODE));
                 Ok(file)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -147,15 +168,25 @@ mod imp {
     }
 
     impl ServiceLockGuard {
-        pub(crate) fn try_lock(
+        fn unlocked() -> Self {
+            Self {
+                file: None,
+                owner_pid: 0,
+            }
+        }
+
+        pub(crate) fn try_lock<S: Service>(
             config: &Config,
             service_hash: &ServiceHash,
         ) -> Result<Self, ServiceLockError> {
+            if !S::__internal_uses_filesystem_service_lock() {
+                return Ok(Self::unlocked());
+            }
             let path = lock_file_path(config, service_hash);
             let file = open_lock_file(config, &path)?;
             match file.try_lock() {
                 Ok(()) => Ok(Self {
-                    file,
+                    file: Some(file),
                     owner_pid: std::process::id(),
                 }),
                 Err(std::fs::TryLockError::WouldBlock) => Err(ServiceLockError::Busy),
@@ -163,11 +194,14 @@ mod imp {
             }
         }
 
-        pub(crate) fn try_lock_with_timeout(
+        pub(crate) fn try_lock_with_timeout<S: Service>(
             config: &Config,
             service_hash: &ServiceHash,
             timeout: Duration,
         ) -> Result<Self, ServiceLockError> {
+            if !S::__internal_uses_filesystem_service_lock() {
+                return Ok(Self::unlocked());
+            }
             let path = lock_file_path(config, service_hash);
             let file = open_lock_file(config, &path)?;
             let start = Instant::now();
@@ -175,7 +209,7 @@ mod imp {
                 match file.try_lock() {
                     Ok(()) => {
                         return Ok(Self {
-                            file,
+                            file: Some(file),
                             owner_pid: std::process::id(),
                         });
                     }
@@ -196,25 +230,31 @@ mod imp {
 #[cfg(not(all(feature = "std", unix)))]
 mod imp {
     use super::ServiceLockError;
-    use crate::{config::Config, service::service_hash::ServiceHash};
+    use crate::{config::Config, service::Service, service::service_hash::ServiceHash};
     use core::time::Duration;
 
     #[derive(Debug)]
     pub(crate) struct ServiceLockGuard;
 
+    impl Drop for ServiceLockGuard {
+        fn drop(&mut self) {}
+    }
+
     impl ServiceLockGuard {
-        pub(crate) fn try_lock(
+        pub(crate) fn try_lock<S: Service>(
             _config: &Config,
             _service_hash: &ServiceHash,
         ) -> Result<Self, ServiceLockError> {
+            let _ = S::__internal_uses_filesystem_service_lock();
             Ok(Self)
         }
 
-        pub(crate) fn try_lock_with_timeout(
+        pub(crate) fn try_lock_with_timeout<S: Service>(
             _config: &Config,
             _service_hash: &ServiceHash,
             _timeout: Duration,
         ) -> Result<Self, ServiceLockError> {
+            let _ = S::__internal_uses_filesystem_service_lock();
             Ok(Self)
         }
     }

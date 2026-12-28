@@ -217,3 +217,185 @@ fn service_drop_uncontended_removes_own_service_file() {
     );
     drop(node);
 }
+
+#[test]
+fn service_drop_lock_timeout_with_original_service_file_cleans_up_on_node_drop() {
+    let env = TempRoot::new("timeout_original_node_drop");
+    let cfg = env.build_config(Duration::from_millis(50));
+
+    let node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc::Service>()
+        .expect("create node");
+    let svc_name: ServiceName = env.service_name.as_str().try_into().expect("service name");
+    let svc = node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create service");
+
+    let lock_files = env.find_files_with_suffix(".service_lock");
+    assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
+    let lock_path = lock_files[0].clone();
+
+    let lock_acquired = Barrier::new(2);
+    let drop_finished = Barrier::new(2);
+
+    std::thread::scope(|s| {
+        let lock_acquired_ref = &lock_acquired;
+        let drop_finished_ref = &drop_finished;
+        let lock_path_ref = &lock_path;
+
+        s.spawn(move || {
+            let lock_file = File::open(lock_path_ref).expect("open .service_lock");
+            lock_file.lock().expect("acquire .service_lock");
+            lock_acquired_ref.wait();
+            drop_finished_ref.wait();
+            lock_file.unlock().expect("unlock .service_lock");
+        });
+
+        lock_acquired.wait();
+        // Original .service is untouched while lock is held -> timeout defers cleanup.
+        drop(svc);
+        drop_finished.wait();
+    });
+
+    assert_eq!(
+        env.find_files_with_suffix(".service").len(),
+        1,
+        "original .service remains until lock is released"
+    );
+    assert_eq!(
+        env.find_files_with_suffix(".service_tag").len(),
+        1,
+        ".service_tag must be retained while original .service cleanup is deferred"
+    );
+
+    // Once lock is released, normal node drop retries deferred cleanup and removes .service + .service_tag.
+    drop(node);
+
+    assert!(
+        env.find_files_with_suffix(".service").is_empty(),
+        "deferred cleanup on node drop must remove orphaned .service file"
+    );
+    assert!(
+        env.find_files_with_suffix(".service_tag").is_empty(),
+        "deferred cleanup on node drop must remove .service_tag file"
+    );
+
+    // Subsequent create on the same topic name must succeed immediately.
+    let node2 = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc::Service>()
+        .expect("create second node");
+    let svc2 = node2
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("recreate service after deferred cleanup");
+    drop(svc2);
+    drop(node2);
+}
+
+#[test]
+fn service_drop_lock_timeout_across_node_drop_preserves_node_record() {
+    let env = TempRoot::new("timeout_across_node_drop");
+    let cfg = env.build_config(Duration::from_millis(50));
+
+    let node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc::Service>()
+        .expect("create node");
+    let svc_name: ServiceName = env.service_name.as_str().try_into().expect("service name");
+    let svc = node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create service");
+
+    let lock_files = env.find_files_with_suffix(".service_lock");
+    assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
+    let lock_path = lock_files[0].clone();
+
+    let lock_acquired = Barrier::new(2);
+    let node_dropped = Barrier::new(2);
+
+    std::thread::scope(|s| {
+        let lock_acquired_ref = &lock_acquired;
+        let node_dropped_ref = &node_dropped;
+        let lock_path_ref = &lock_path;
+
+        s.spawn(move || {
+            let lock_file = File::open(lock_path_ref).expect("open .service_lock");
+            lock_file.lock().expect("acquire .service_lock");
+            lock_acquired_ref.wait();
+            node_dropped_ref.wait();
+            lock_file.unlock().expect("unlock .service_lock");
+        });
+
+        lock_acquired.wait();
+        drop(svc);
+        drop(node);
+        node_dropped.wait();
+    });
+
+    assert_eq!(
+        env.find_files_with_suffix(".service").len(),
+        1,
+        "original .service must still be present"
+    );
+    assert_eq!(
+        env.find_files_with_suffix(".service_tag").len(),
+        1,
+        ".service_tag must be preserved when node drop cannot acquire lock"
+    );
+    assert!(
+        !env.find_files_with_suffix(".node_monitor").is_empty(),
+        "node monitoring record must be preserved so dead-node cleanup can reclaim .service"
+    );
+}
+
+#[test]
+fn same_node_concurrent_drop_and_reopen_preserves_service_tag() {
+    let env = TempRoot::new("concurrent_drop_reopen_tag");
+    let cfg = env.build_config(Duration::from_millis(500));
+
+    let node = NodeBuilder::new()
+        .config(&cfg)
+        .create::<ipc_threadsafe::Service>()
+        .expect("create threadsafe node");
+    let svc_name: ServiceName = env.service_name.as_str().try_into().expect("service name");
+
+    for _ in 0..40 {
+        let svc1 = node
+            .service_builder(&svc_name)
+            .publish_subscribe::<u64>()
+            .open_or_create()
+            .expect("initial create");
+        let start = Barrier::new(2);
+        let svc2 = std::thread::scope(|s| {
+            let start_ref = &start;
+            let node_ref = &node;
+            let svc_name_ref = &svc_name;
+            let handle = s.spawn(move || {
+                start_ref.wait();
+                node_ref
+                    .service_builder(svc_name_ref)
+                    .publish_subscribe::<u64>()
+                    .open_or_create()
+                    .expect("concurrent reopen")
+            });
+            start.wait();
+            drop(svc1);
+            handle.join().expect("join reopen thread")
+        });
+
+        assert_eq!(
+            env.find_files_with_suffix(".service_tag").len(),
+            1,
+            "reopened service on the same node lost its .service_tag"
+        );
+        drop(svc2);
+    }
+    drop(node);
+}
