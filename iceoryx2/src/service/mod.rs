@@ -753,6 +753,38 @@ pub mod internal {
         trace!(from origin, "Send dead node signal on service {}.", service_name);
     }
 
+    pub(crate) fn try_acquire_force_remove_lock<S: Service>(
+        origin: &str,
+        msg: &str,
+        service_hash: &ServiceHash,
+        config: &config::Config,
+    ) -> Result<Option<crate::service::service_lock::ServiceLockGuard>, ServiceRemoveError> {
+        if S::__internal_uses_filesystem_service_lock()
+            && crate::service::service_lock::static_service_file_is_absent(config, service_hash)
+        {
+            return Ok(None);
+        }
+        let mut service_lock =
+            match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
+                config,
+                service_hash,
+                config.global.creation_timeout,
+            ) {
+                Ok(guard) => guard,
+                Err(crate::service::service_lock::ServiceLockError::InsufficientPermissions) => {
+                    fail!(from origin, with ServiceRemoveError::InsufficientPermissions,
+                        "{msg} since the service lock could not be acquired due to insufficient permissions.");
+                }
+                Err(crate::service::service_lock::ServiceLockError::Busy)
+                | Err(crate::service::service_lock::ServiceLockError::InternalError) => {
+                    fail!(from origin, with ServiceRemoveError::InternalError,
+                        "{msg} since the service lock could not be acquired.");
+                }
+            };
+        service_lock.arm_unlink_if_no_service();
+        Ok(Some(service_lock))
+    }
+
     pub trait ServiceInternal<S: Service> {
         #[doc(hidden)]
         fn __internal_uses_filesystem_service_lock() -> bool {
@@ -773,26 +805,11 @@ pub mod internal {
             let msg = format!("Unable to remove all resources of the service \"{service_name}\"");
             let service_hash =
                 ServiceHash::new::<S::ServiceNameHasher>(service_name, messaging_pattern);
-            let mut service_lock =
-                match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
-                    config,
-                    &service_hash,
-                    config.global.creation_timeout,
-                ) {
-                    Ok(guard) => guard,
-                    Err(
-                        crate::service::service_lock::ServiceLockError::InsufficientPermissions,
-                    ) => {
-                        fail!(from origin, with ServiceRemoveError::InsufficientPermissions,
-                            "{msg} since the service lock could not be acquired due to insufficient permissions.");
-                    }
-                    Err(crate::service::service_lock::ServiceLockError::Busy)
-                    | Err(crate::service::service_lock::ServiceLockError::InternalError) => {
-                        fail!(from origin, with ServiceRemoveError::InternalError,
-                            "{msg} since the service lock could not be acquired.");
-                    }
-                };
-            service_lock.arm_unlink_if_no_service();
+            let Some(service_lock) =
+                try_acquire_force_remove_lock::<S>(origin, &msg, &service_hash, config)?
+            else {
+                return Ok(false);
+            };
 
             let result = match read_static_service_config::<S>(config, &service_hash) {
                 Ok(Some(static_config)) => {
@@ -1884,5 +1901,67 @@ mod ownership_recheck_tests {
             ),
             Err(ServiceRemoveNodeError::Interrupt)
         );
+    }
+
+    #[cfg(all(unix, feature = "std"))]
+    #[test]
+    fn force_remove_absent_service_is_read_only_noop() {
+        use super::{MessagingPattern, Service, ServiceHash, internal};
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let pid = std::process::id();
+        let name = ServiceName::new("force_remove/absent/noop").unwrap();
+        let hash = ServiceHash::new::<<ipc::Service as Service>::ServiceNameHasher>(
+            &name,
+            MessagingPattern::PublishSubscribe,
+        );
+
+        // Case 1: non-existent root_path -> returns Ok(None) (Ok(false)) and creates nothing.
+        let missing_root = std::env::temp_dir().join(format!("iox2_force_rm_missing_{pid}"));
+        let _ = std::fs::remove_dir_all(&missing_root);
+        let mut cfg_missing = Config::default();
+        cfg_missing
+            .global
+            .set_root_path(&missing_root.to_str().unwrap().try_into().unwrap());
+        cfg_missing.global.prefix = format!("frm_{pid}_").as_str().try_into().unwrap();
+
+        let lock = internal::try_acquire_force_remove_lock::<ipc::Service>(
+            "test",
+            "msg",
+            &hash,
+            &cfg_missing,
+        )
+        .expect("absent service in missing root must succeed");
+        assert!(lock.is_none());
+        assert!(
+            !missing_root.exists(),
+            "force remove on absent service must not create missing root directory"
+        );
+
+        // Case 2: existing read-only services dir (0o500) -> returns Ok(None) and creates no .service_locks.
+        let ro_root = std::env::temp_dir().join(format!("iox2_force_rm_ro_{pid}"));
+        let _ = std::fs::remove_dir_all(&ro_root);
+        let ro_services = ro_root.join("services");
+        std::fs::create_dir_all(&ro_services).expect("create ro services");
+        std::fs::set_permissions(&ro_services, Permissions::from_mode(0o500)).expect("chmod 0500");
+
+        let mut cfg_ro = Config::default();
+        cfg_ro
+            .global
+            .set_root_path(&ro_root.to_str().unwrap().try_into().unwrap());
+        cfg_ro.global.prefix = format!("frr_{pid}_").as_str().try_into().unwrap();
+
+        let lock_ro =
+            internal::try_acquire_force_remove_lock::<ipc::Service>("test", "msg", &hash, &cfg_ro)
+                .expect("absent service in read-only services dir must succeed");
+        assert!(lock_ro.is_none());
+        assert!(
+            !ro_services.join(".service_locks").exists(),
+            "force remove on absent service must not create .service_locks"
+        );
+
+        let _ = std::fs::set_permissions(&ro_services, Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&ro_root);
     }
 }

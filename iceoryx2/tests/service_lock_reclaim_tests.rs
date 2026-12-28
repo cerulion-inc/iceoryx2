@@ -69,20 +69,112 @@ impl ReclaimTestEnv {
         self.services_dir().join(".service_locks")
     }
 
+    fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut padded = Vec::with_capacity(data.len() + 72);
+        padded.extend_from_slice(data);
+        padded.push(0x80);
+        while (padded.len() % 64) != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in padded.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for (i, word) in w.iter_mut().take(16).enumerate() {
+                let o = i * 4;
+                *word = u32::from_be_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(val);
+            }
+        }
+        let mut out = String::with_capacity(64);
+        for word in h {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+
+    fn sharded_lock_path(locks_dir: &Path, static_name: &[u8]) -> PathBuf {
+        let hex = Self::sha256_hex(static_name);
+        locks_dir
+            .join(&hex[..1])
+            .join(format!("{hex}.service_lock"))
+    }
+
+    fn write_orphan_lock(&self, static_name: &str) -> PathBuf {
+        let p = Self::sharded_lock_path(&self.locks_dir(), static_name.as_bytes());
+        fs::create_dir_all(p.parent().expect("bucket parent")).expect("mkdir bucket");
+        fs::write(&p, static_name.as_bytes()).expect("write orphan lock");
+        p
+    }
+
     fn lock_files(&self) -> Vec<PathBuf> {
-        let Ok(entries) = fs::read_dir(self.locks_dir()) else {
+        let Ok(buckets) = fs::read_dir(self.locks_dir()) else {
             return Vec::new();
         };
-        entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.ends_with(".service_lock"))
-                    .unwrap_or(false)
-            })
-            .collect()
+        let mut files = Vec::new();
+        for bucket in buckets.flatten() {
+            if let Ok(entries) = fs::read_dir(bucket.path()) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.ends_with(".service_lock"))
+                        .unwrap_or(false)
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        files
     }
 
     fn service_files(&self) -> Vec<PathBuf> {
@@ -102,11 +194,8 @@ impl ReclaimTestEnv {
     }
 
     fn lock_path_for_hash(&self, hash: &ServiceHash) -> PathBuf {
-        self.locks_dir().join(format!(
-            "{}{}.service.service_lock",
-            self.prefix,
-            hash.as_str()
-        ))
+        let static_name = format!("{}{}.service", self.prefix, hash.as_str());
+        Self::sharded_lock_path(&self.locks_dir(), static_name.as_bytes())
     }
 
     fn service_path_for_hash(&self, hash: &ServiceHash) -> PathBuf {
@@ -193,10 +282,12 @@ fn dead_node_helper_entrypoint() {
     let svc_name: ServiceName = svc_name_str.as_str().try_into().expect("svc name");
     let hash = ReclaimTestEnv::hash_for(&svc_name);
     let services_dir = root.join("services");
-    let service_path = services_dir.join(format!("{prefix}{}.service", hash.as_str()));
-    let lock_path = services_dir
-        .join(".service_locks")
-        .join(format!("{prefix}{}.service.service_lock", hash.as_str()));
+    let static_name = format!("{prefix}{}.service", hash.as_str());
+    let service_path = services_dir.join(&static_name);
+    let lock_path = ReclaimTestEnv::sharded_lock_path(
+        &services_dir.join(".service_locks"),
+        static_name.as_bytes(),
+    );
 
     match mode.as_str() {
         "create_and_die" => {
@@ -421,19 +512,14 @@ fn orphan_lock_sweep_via_dead_node_cleanup_respects_live_busy_and_symlink_locks(
 
     // 2. Orphan .service_lock files with no .service file and no tags (simulating crash
     //    between lock creation and tag creation).
-    let orphan1 = env
-        .locks_dir()
-        .join(format!("{}orphan_hash_1.service.service_lock", env.prefix));
-    let orphan2 = env
-        .locks_dir()
-        .join(format!("{}orphan_hash_2.service.service_lock", env.prefix));
-    fs::write(&orphan1, b"").expect("write orphan1");
-    fs::write(&orphan2, b"").expect("write orphan2");
+    let orphan1 = env.write_orphan_lock(&format!("{}orphan_hash_1.service", env.prefix));
+    let orphan2 = env.write_orphan_lock(&format!("{}orphan_hash_2.service", env.prefix));
 
     // 3. Busy (held-flock) orphan .service_lock MUST NOT be unlinked.
-    let busy_lock_path = env
-        .locks_dir()
-        .join(format!("{}busy_orphan.service.service_lock", env.prefix));
+    let busy_static = format!("{}busy_orphan.service", env.prefix);
+    let busy_lock_path =
+        ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), busy_static.as_bytes());
+    fs::create_dir_all(busy_lock_path.parent().expect("busy bucket")).expect("mkdir busy bucket");
     let busy_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -441,19 +527,35 @@ fn orphan_lock_sweep_via_dead_node_cleanup_respects_live_busy_and_symlink_locks(
         .open(&busy_lock_path)
         .expect("create busy_lock");
     busy_file.lock().expect("lock busy_lock");
+    {
+        use std::io::Write;
+        (&busy_file)
+            .write_all(busy_static.as_bytes())
+            .expect("write busy static name");
+    }
 
     // 4. Symlink at a .service_lock path MUST NOT be unlinked and its target MUST stay untouched.
     let victim_target = env.root.join("victim_target.txt");
     fs::write(&victim_target, b"DO_NOT_TOUCH").expect("write victim");
-    let symlink_lock = env
-        .locks_dir()
-        .join(format!("{}symlink_orphan.service.service_lock", env.prefix));
+    let symlink_static = format!("{}symlink_orphan.service", env.prefix);
+    let symlink_lock =
+        ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), symlink_static.as_bytes());
+    fs::create_dir_all(symlink_lock.parent().expect("symlink bucket"))
+        .expect("mkdir symlink bucket");
     symlink(&victim_target, &symlink_lock).expect("create symlink lock");
 
     // 5. Spawn a dead node with NO service tags, then clean it via blocking_remove_stale_resources(Duration::ZERO).
     env.spawn_dead_node_helper("node_only_no_tags_and_die", "reclaim/orphan/unused");
     let cleaned = env.cleanup_all_dead_nodes_via_list();
     assert_eq!(cleaned, 1);
+
+    // Run enough bounded bucket sweeps to cover all 16 hex buckets.
+    for _ in 0..16 {
+        let _n = NodeBuilder::new()
+            .config(&env.config)
+            .create::<ipc::Service>()
+            .expect("sweep node");
+    }
 
     assert!(!orphan1.exists(), "orphan1 should be reclaimed");
     assert!(!orphan2.exists(), "orphan2 should be reclaimed");
@@ -474,11 +576,16 @@ fn orphan_lock_sweep_via_dead_node_cleanup_respects_live_busy_and_symlink_locks(
     drop(busy_file);
     let _ = fs::remove_file(&symlink_lock);
     drop(live_svc);
-    // Next node creation sweeps the now-unlocked busy_lock_path too.
-    let _node2 = NodeBuilder::new()
-        .config(&env.config)
-        .create::<ipc::Service>()
-        .expect("node2");
+    // Subsequent node creations sweep the now-unlocked busy_lock_path too.
+    for _ in 0..16 {
+        let _node2 = NodeBuilder::new()
+            .config(&env.config)
+            .create::<ipc::Service>()
+            .expect("node2");
+        if env.lock_files().is_empty() {
+            break;
+        }
+    }
     assert_eq!(
         env.lock_files().len(),
         0,
@@ -491,40 +598,60 @@ fn orphan_lock_sweep_on_node_creation_with_no_dead_nodes_and_is_bounded() {
     let env = ReclaimTestEnv::new("orphan_node_create");
     fs::create_dir_all(env.locks_dir()).expect("mkdir locks dir");
 
-    // Plant 80 orphan .service_lock files (exceeds single-sweep cap of 64) with ZERO dead nodes.
+    // Plant 80 orphan .service_lock files in the SAME bucket (exceeds single-sweep cap of 64)
+    // with ZERO dead nodes.
     const TOTAL_ORPHANS: usize = 80;
-    for i in 0..TOTAL_ORPHANS {
-        let p = env.locks_dir().join(format!(
-            "{}bounded_orphan_{i:03}.service.service_lock",
-            env.prefix
-        ));
-        fs::write(&p, b"").expect("write orphan");
+    let mut planted = 0usize;
+    let mut idx = 0usize;
+    while planted < TOTAL_ORPHANS {
+        let static_name = format!("{}bounded_orphan_{idx:05}.service", env.prefix);
+        idx += 1;
+        let hex = ReclaimTestEnv::sha256_hex(static_name.as_bytes());
+        if hex.starts_with('0') {
+            env.write_orphan_lock(&static_name);
+            planted += 1;
+        }
     }
     assert_eq!(env.lock_files().len(), TOTAL_ORPHANS);
 
-    // First NodeBuilder::create (with cleanup_dead_nodes_on_creation = false) runs a bounded sweep:
-    // reclaims at most 64 entries so startup cost stays bounded.
-    let _n1 = NodeBuilder::new()
-        .config(&env.config)
-        .create::<ipc::Service>()
-        .expect("n1");
-    let after_first = env.lock_files().len();
+    // Sweep until bucket '0' is hit once: that single sweep must reclaim at most 64 entries.
+    let mut after_first_hit = TOTAL_ORPHANS;
+    for _ in 0..16 {
+        let _n = NodeBuilder::new()
+            .config(&env.config)
+            .create::<ipc::Service>()
+            .expect("n1");
+        let remaining = env.lock_files().len();
+        if remaining < TOTAL_ORPHANS {
+            after_first_hit = remaining;
+            break;
+        }
+    }
     assert!(
-        after_first > 0 && after_first < TOTAL_ORPHANS,
-        "expected bounded sweep to reclaim a cap of entries (remaining={after_first})"
+        after_first_hit > 0 && after_first_hit < TOTAL_ORPHANS,
+        "expected bounded sweep to reclaim at most 64 entries on first bucket hit (remaining={after_first_hit})"
+    );
+    assert!(
+        TOTAL_ORPHANS - after_first_hit <= 64,
+        "single sweep must never reclaim more than 64 entries"
     );
 
-    // Second NodeBuilder::create (with cleanup_dead_nodes_on_creation = true) reclaims the rest.
+    // Subsequent sweeps hit bucket '0' again and reclaim the rest.
     let mut cfg_cleanup = env.config.clone();
     cfg_cleanup.global.node.cleanup_dead_nodes_on_creation = true;
-    let _n2 = NodeBuilder::new()
-        .config(&cfg_cleanup)
-        .create::<ipc::Service>()
-        .expect("n2");
+    for _ in 0..16 {
+        let _n2 = NodeBuilder::new()
+            .config(&cfg_cleanup)
+            .create::<ipc::Service>()
+            .expect("n2");
+        if env.lock_files().is_empty() {
+            break;
+        }
+    }
     assert_eq!(
         env.lock_files().len(),
         0,
-        "second sweep should reclaim all remaining orphan .service_lock files"
+        "subsequent sweeps should reclaim all remaining orphan .service_lock files"
     );
 }
 
@@ -699,10 +826,11 @@ fn custom_root_with_spaces_prefix_and_suffix_reclaims_lock() {
         .create()
         .expect("create service under custom root");
 
-    let expected_lock = root
-        .join("services")
-        .join(".service_locks")
-        .join(format!("pre@{pid}_{}.srv~1.service_lock", hash.as_str()));
+    let static_name = format!("pre@{pid}_{}.srv~1", hash.as_str());
+    let expected_lock = ReclaimTestEnv::sharded_lock_path(
+        &root.join("services").join(".service_locks"),
+        static_name.as_bytes(),
+    );
     assert!(
         expected_lock.exists(),
         "lock file must exist at {:?}",
@@ -752,22 +880,12 @@ fn configs_with_service_and_service_lock_suffixes_do_not_collide() {
         .create()
         .expect("create .service_lock");
 
-    let static_a = env
-        .services_dir()
-        .join(format!("{}{}.service", env.prefix, hash.as_str()));
-    let static_b = env
-        .services_dir()
-        .join(format!("{}{}.service_lock", env.prefix, hash.as_str()));
-    let lock_a = env.locks_dir().join(format!(
-        "{}{}.service.service_lock",
-        env.prefix,
-        hash.as_str()
-    ));
-    let lock_b = env.locks_dir().join(format!(
-        "{}{}.service_lock.service_lock",
-        env.prefix,
-        hash.as_str()
-    ));
+    let static_a_name = format!("{}{}.service", env.prefix, hash.as_str());
+    let static_b_name = format!("{}{}.service_lock", env.prefix, hash.as_str());
+    let static_a = env.services_dir().join(&static_a_name);
+    let static_b = env.services_dir().join(&static_b_name);
+    let lock_a = ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), static_a_name.as_bytes());
+    let lock_b = ReclaimTestEnv::sharded_lock_path(&env.locks_dir(), static_b_name.as_bytes());
 
     assert!(static_a.exists(), "config A static file must exist");
     assert!(static_b.exists(), "config B static file must exist");
@@ -868,41 +986,33 @@ fn orphan_sweep_advances_past_512_non_deletable_entries_on_repeated_node_creates
 
     const LIVE_COUNT: usize = 600;
     for i in 0..LIVE_COUNT {
-        let name = format!("live_entry_{i:04}");
-        fs::write(
-            env.services_dir()
-                .join(format!("{}{name}.service", env.prefix)),
-            b"live",
-        )
-        .expect("write live service");
-        fs::write(
-            env.locks_dir()
-                .join(format!("{}{name}.service.service_lock", env.prefix)),
-            b"",
-        )
-        .expect("write live lock");
+        let static_name = format!("{}live_entry_{i:04}.service", env.prefix);
+        fs::write(env.services_dir().join(&static_name), b"live").expect("write live service");
+        env.write_orphan_lock(&static_name);
     }
 
-    let orphan = env
-        .locks_dir()
-        .join(format!("{}late_orphan.service.service_lock", env.prefix));
-    fs::write(&orphan, b"").expect("write late orphan");
+    let mut orphans = Vec::new();
+    for i in 0..32 {
+        let static_name = format!("{}late_orphan_{i:03}.service", env.prefix);
+        orphans.push(env.write_orphan_lock(&static_name));
+    }
 
-    let mut reclaimed = false;
-    for _ in 0..4 {
+    for _ in 0..16 {
         let _n = NodeBuilder::new()
             .config(&env.config)
             .create::<ipc::Service>()
-            .expect("create node to trigger bounded sweep");
-        if !orphan.exists() {
-            reclaimed = true;
+            .expect("create node to trigger bounded bucket sweep");
+        if orphans.iter().all(|p| !p.exists()) {
             break;
         }
     }
-    assert!(
-        reclaimed,
-        "repeated bounded sweeps must advance cursor past >512 live entries and reclaim orphan"
-    );
+    for orphan in &orphans {
+        assert!(
+            !orphan.exists(),
+            "repeated bounded sharded sweeps must reach all buckets past >512 live entries and reclaim {:?}",
+            orphan
+        );
+    }
     assert_eq!(env.lock_files().len(), LIVE_COUNT);
 }
 

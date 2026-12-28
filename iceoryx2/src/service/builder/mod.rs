@@ -68,6 +68,7 @@ use crate::prelude::AttributeSpecifier;
 use crate::prelude::AttributeVerifier;
 use crate::service;
 use crate::service::__internal_details;
+use crate::service::dynamic_config::DeregisterNodeState;
 use crate::service::dynamic_config::DynamicConfig;
 use crate::service::dynamic_config::MessagingPatternSettings;
 use crate::service::dynamic_config::RegisterNodeResult;
@@ -815,9 +816,27 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                     ) {
                         Ok(tag) => tag,
                         Err(e) => {
-                            self.shared_node
-                                .registered_services()
-                                .remove(service_config.service_hash(), |_| {});
+                            let mut no_more_owners = false;
+                            self.shared_node.registered_services().remove(
+                                service_config.service_hash(),
+                                |handle| match dynamic_config.get().deregister_node_id(handle) {
+                                    Ok(DeregisterNodeState::NoMoreOwners) => {
+                                        no_more_owners = true;
+                                    }
+                                    Ok(DeregisterNodeState::HasOwners) => {}
+                                    Err(dereg_err) => {
+                                        warn!(from self,
+                                            "Unable to deregister node {} from service during rollback. [{dereg_err:?}]",
+                                            self.shared_node.id());
+                                    }
+                                },
+                            );
+                            if !no_more_owners {
+                                unlocked_static_details.release_ownership();
+                                dynamic_config.release_ownership();
+                                release_service_resource_ownership(&resource);
+                                service_lock.disarm_unlink_if_no_service();
+                            }
                             return Err(map_recreate_service_tag_create_error(self, msg, e));
                         }
                     }
