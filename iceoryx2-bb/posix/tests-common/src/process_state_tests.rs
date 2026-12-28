@@ -682,6 +682,11 @@ pub fn relinquish_releases_lock_and_retains_files_for_cleaner() {
     assert_that!(monitor.state(), eq Ok(ProcessState::Dead));
 
     let cleaner = ProcessCleaner::new(&path).unwrap();
+    assert_that!(monitor.state(), eq Ok(ProcessState::CleaningUp));
+    assert_that!(
+        ProcessCleaner::new(&path).err(),
+        eq Some(ProcessCleanerCreateError::ProcessIsBeingCleanedUpOrCrashedDuringCleanup)
+    );
     drop(cleaner);
 
     assert_that!(File::does_exist(&path).unwrap(), eq false);

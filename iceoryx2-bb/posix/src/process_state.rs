@@ -1318,7 +1318,11 @@ impl ProcessCleaner {
         owner_lock_file.acquire_ownership();
         lock_guard
             .entry(*path)
-            .and_modify(|v| v.state = ProcessState::CleaningUp);
+            .and_modify(|v| v.state = ProcessState::CleaningUp)
+            .or_insert(ProcessStateTracker {
+                state: ProcessState::CleaningUp,
+                owned_by_process: false,
+            });
         Ok(Self {
             files: StateFiles {
                 state: Some(state_file),
