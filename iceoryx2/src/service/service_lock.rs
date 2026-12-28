@@ -498,10 +498,11 @@ mod tests {
     use crate::service::messaging_pattern::MessagingPattern;
     use crate::service::service_hash::ServiceHash;
     use crate::service::service_name::ServiceName;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use alloc::sync::Arc;
     use core::time::Duration;
+    use iceoryx2_bb_concurrency::atomic::{AtomicUsize, Ordering};
     use std::path::PathBuf;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
 
     fn test_config(tag: &str) -> (PathBuf, Config) {
         let root = std::env::temp_dir().join(format!(

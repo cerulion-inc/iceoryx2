@@ -12,7 +12,6 @@
 
 #![cfg(all(unix, feature = "std"))]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use iceoryx2::config::Config;
 use iceoryx2::node::NodeState;
@@ -22,6 +21,7 @@ use iceoryx2::service::builder::publish_subscribe::{
 };
 use iceoryx2::service::messaging_pattern::MessagingPattern;
 use iceoryx2::service::service_hash::ServiceHash;
+use iceoryx2_bb_concurrency::atomic::{AtomicUsize, Ordering};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -534,7 +534,6 @@ fn concurrent_create_close_cleanup_churn_never_returns_internal_error_or_leaks_l
         let barrier = Arc::clone(&barrier);
         let internal_errors = Arc::clone(&internal_errors);
         let successes = Arc::clone(&successes);
-        let svc_name = svc_name;
 
         handles.push(std::thread::spawn(move || {
             let node = NodeBuilder::new()
@@ -613,5 +612,44 @@ fn concurrent_create_close_cleanup_churn_never_returns_internal_error_or_leaks_l
         env.lock_files().len(),
         0,
         "no .service_lock files may remain after concurrent churn completes"
+    );
+}
+
+#[test]
+fn publisher_create_send_drop_churn_leaves_no_service_lock_files() {
+    let env = ReclaimTestEnv::new("publisher_churn");
+    let node = NodeBuilder::new()
+        .config(&env.config)
+        .create::<ipc::Service>()
+        .expect("node");
+
+    for idx in 0..32u64 {
+        let name: ServiceName = format!("reclaim/publisher/churn_{idx}")
+            .as_str()
+            .try_into()
+            .unwrap();
+        let service = node
+            .service_builder(&name)
+            .publish_subscribe::<u64>()
+            .create()
+            .expect("create service");
+        let publisher = service
+            .publisher_builder()
+            .create()
+            .expect("create publisher");
+        publisher.send_copy(idx).expect("send sample");
+        drop(publisher);
+        drop(service);
+    }
+
+    assert_eq!(
+        env.service_files().len(),
+        0,
+        "no .service files may remain after publisher churn"
+    );
+    assert_eq!(
+        env.lock_files().len(),
+        0,
+        "no .service_lock files may remain after publisher churn"
     );
 }
