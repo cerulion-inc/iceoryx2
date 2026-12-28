@@ -145,7 +145,11 @@ mod imp {
             return Err(ServiceLockError::InternalError);
         }
 
-        let file = File::open(path).map_err(map_io_err)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(map_io_err)?;
         let fstat = file.metadata().map_err(map_io_err)?;
         if !fstat.file_type().is_file() {
             return Err(ServiceLockError::InternalError);
