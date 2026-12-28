@@ -795,6 +795,9 @@ fn list_including_unfinished<Service: service::Service>(
     config: &<Service::StaticStorage as NamedConceptMgmt>::Configuration,
 ) -> Result<Vec<FileName>, NamedConceptListError> {
     let mut names = <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config)?;
+    if !Service::__internal_uses_filesystem_service_lock() {
+        return Ok(names);
+    }
     let path = config.get_path_hint();
 
     match Directory::does_exist(path) {

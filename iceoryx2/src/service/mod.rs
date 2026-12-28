@@ -773,7 +773,28 @@ pub mod internal {
             let msg = format!("Unable to remove all resources of the service \"{service_name}\"");
             let service_hash =
                 ServiceHash::new::<S::ServiceNameHasher>(service_name, messaging_pattern);
-            match read_static_service_config::<S>(config, &service_hash) {
+            let mut service_lock =
+                match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
+                    config,
+                    &service_hash,
+                    config.global.creation_timeout,
+                ) {
+                    Ok(guard) => guard,
+                    Err(
+                        crate::service::service_lock::ServiceLockError::InsufficientPermissions,
+                    ) => {
+                        fail!(from origin, with ServiceRemoveError::InsufficientPermissions,
+                            "{msg} since the service lock could not be acquired due to insufficient permissions.");
+                    }
+                    Err(crate::service::service_lock::ServiceLockError::Busy)
+                    | Err(crate::service::service_lock::ServiceLockError::InternalError) => {
+                        fail!(from origin, with ServiceRemoveError::InternalError,
+                            "{msg} since the service lock could not be acquired.");
+                    }
+                };
+            service_lock.arm_unlink_if_no_service();
+
+            let result = match read_static_service_config::<S>(config, &service_hash) {
                 Ok(Some(static_config)) => {
                     unsafe { S::__internal_remove_service(&static_config, config)? };
 
@@ -799,7 +820,9 @@ pub mod internal {
                         }
                     }
                 }
-            }
+            };
+            drop(service_lock);
+            result
         }
 
         /// # Safety
@@ -1162,11 +1185,12 @@ pub mod internal {
             };
 
             if remove_service {
-                let same_service = matches!(
+                let same_service = confirm_same_service_for_removal(
                     read_static_service_config::<S>(config, service_hash),
-                    Ok(Some(ref current))
-                        if current.unique_service_id() == static_config.unique_service_id()
-                );
+                    static_config.unique_service_id(),
+                    &origin,
+                    msg,
+                )?;
                 if same_service {
                     unsafe { Self::__internal_remove_service(&static_config, config)? };
                 }
@@ -1233,10 +1257,13 @@ fn unfinished_static_service_identity<S: Service>(
     static_storage_config: &<S::StaticStorage as NamedConceptMgmt>::Configuration,
     name: &FileName,
 ) -> Option<(u64, u64)> {
+    use iceoryx2_bb_container::semantic_string::SemanticString;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let path = static_storage_config.path_for(name);
-    let meta = std::fs::symlink_metadata(path.to_string()).ok()?;
+    let meta = std::fs::symlink_metadata(OsStr::from_bytes(path.as_bytes())).ok()?;
     if meta.file_type().is_file() && (meta.permissions().mode() & 0o777) == 0o600 {
         Some((meta.dev(), meta.ino()))
     } else {
@@ -1752,5 +1779,110 @@ fn open_dynamic_config<S: Service>(
                 fail!(from origin, with ServiceDetailsError::InternalError,
                     "{} due to an internal failure while opening the services dynamic config.", msg);
             }
+    }
+}
+
+fn confirm_same_service_for_removal(
+    recheck: Result<Option<StaticConfig>, ServiceDetailsError>,
+    expected_service_id: UniqueServiceId,
+    origin: &str,
+    msg: &str,
+) -> Result<bool, ServiceRemoveNodeError> {
+    match recheck {
+        Ok(Some(ref current)) => Ok(current.unique_service_id() == expected_service_id),
+        Ok(None) => Ok(false),
+        Err(ServiceDetailsError::Interrupt) => {
+            fail!(from origin, with ServiceRemoveNodeError::Interrupt,
+                "{msg} since an interrupt signal was raised while rechecking the static service config.");
+        }
+        Err(ServiceDetailsError::InsufficientPermissions) => {
+            fail!(from origin, with ServiceRemoveNodeError::InsufficientPermissions,
+                "{msg} due to insufficient permissions while rechecking the static service config.");
+        }
+        Err(ServiceDetailsError::VersionMismatch) => {
+            fail!(from origin, with ServiceRemoveNodeError::VersionMismatch,
+                "{msg} since the static service config version does not match.");
+        }
+        Err(e) => {
+            fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                "{msg} since the static service config could not be rechecked. [{e:?}]");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ownership_recheck_tests {
+    use super::{
+        ServiceDetailsError, ServiceRemoveNodeError, StaticConfig, UniqueServiceId,
+        confirm_same_service_for_removal,
+    };
+    use crate::config::Config;
+    use crate::service::ipc;
+    use crate::service::service_name::ServiceName;
+
+    #[test]
+    fn ownership_recheck_propagates_read_errors_and_skips_missing_or_different_service() {
+        let name = ServiceName::new("recheck/ownership/test").unwrap();
+        let cfg = Config::default();
+        let mut s1 = StaticConfig::new_publish_subscribe::<ipc::Service>(&name, &cfg);
+        s1.unique_service_id =
+            UniqueServiceId::from_publish_subscribe_service::<ipc::Service>(&name, &cfg).unwrap();
+        let mut s2 = StaticConfig::new_publish_subscribe::<ipc::Service>(&name, &cfg);
+        s2.unique_service_id =
+            UniqueServiceId::from_publish_subscribe_service::<ipc::Service>(&name, &cfg).unwrap();
+
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Ok(Some(s1.clone())),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(Ok(Some(s2)), s1.unique_service_id(), "test", "msg"),
+            Ok(false)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(Ok(None), s1.unique_service_id(), "test", "msg"),
+            Ok(false)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::FailedToReadStaticServiceInfo),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::InternalError)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::InsufficientPermissions),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::InsufficientPermissions)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::VersionMismatch),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::VersionMismatch)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::Interrupt),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::Interrupt)
+        );
     }
 }

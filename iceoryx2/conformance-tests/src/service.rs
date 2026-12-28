@@ -1345,6 +1345,32 @@ pub mod service {
             is_ok
         );
 
+        #[cfg(all(unix, feature = "std"))]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let cfg = test.context().config();
+            let mut lock_dir = *cfg.global.root_path();
+            if lock_dir
+                .add_path_entry(&cfg.global.service.directory)
+                .is_ok()
+            {
+                let hash = iceoryx2::service::service_hash::ServiceHash::new::<
+                    Sut::ServiceNameHasher,
+                >(&service_name, Factory::messaging_pattern());
+                let mut lock_name = alloc::vec::Vec::new();
+                lock_name.extend_from_slice(cfg.global.prefix.as_bytes());
+                lock_name.extend_from_slice(hash.as_str().as_bytes());
+                lock_name
+                    .extend_from_slice(cfg.global.service.static_config_storage_suffix.as_bytes());
+                lock_name.extend_from_slice(b".service_lock");
+                let lock_path = std::path::PathBuf::from(OsStr::from_bytes(lock_dir.as_bytes()))
+                    .join(".service_locks")
+                    .join(OsStr::from_bytes(&lock_name));
+                assert_that!(lock_path.exists(), eq false);
+            }
+        }
+
         let create_sut = test.create(&node, &service_name, &AttributeSpecifier::new());
         assert_that!(create_sut, is_ok);
 

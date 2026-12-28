@@ -405,7 +405,8 @@ impl TestEnv {
         hash: &iceoryx2::service::service_hash::ServiceHash,
     ) -> PathBuf {
         root.join("services")
-            .join(format!("{prefix}{}.service_lock", hash.as_str()))
+            .join(".service_locks")
+            .join(format!("{prefix}{}.service.service_lock", hash.as_str()))
     }
 
     fn service_lock_path(&self) -> PathBuf {
@@ -2133,8 +2134,8 @@ fn closing_while_lock_held_finishes_within_creation_timeout() {
     let mut owner_stdout = BufReader::new(owner.stdout.take().expect("owner stdout"));
     assert!(wait_for_stdout_line(&mut owner_stdout, "CLOSE_READY"));
 
-    let lock_files: Vec<PathBuf> = fs::read_dir(env.root.join("services"))
-        .expect("read services dir")
+    let lock_files: Vec<PathBuf> = fs::read_dir(env.root.join("services").join(".service_locks"))
+        .expect("read service_locks dir")
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -2208,6 +2209,7 @@ fn symlink_and_dir_lock_files_are_refused_and_target_untouched() {
             <ipc::Service as iceoryx2::service::Service>::ServiceNameHasher,
         >(&svc_name, MessagingPattern::PublishSubscribe);
         let lock_path = TestEnv::service_lock_path_for(&env.root, &env.prefix, &hash);
+        fs::create_dir_all(lock_path.parent().expect("lock parent")).expect("mkdir .service_locks");
         let target_path = env.root.join("victim_target.txt");
 
         match case {
@@ -2459,8 +2461,8 @@ fn service_list_ignores_service_lock_files() {
     assert_eq!(count_alive, 1, "expected 1 listed service while alive");
 
     // While alive, the service's .service_lock file exists, and Service::list returns 1.
-    let lock_count_alive = fs::read_dir(env.root.join("services"))
-        .expect("read services")
+    let lock_count_alive = fs::read_dir(env.root.join("services").join(".service_locks"))
+        .expect("read service_locks")
         .flatten()
         .filter(|e| {
             e.file_name()
@@ -2476,8 +2478,8 @@ fn service_list_ignores_service_lock_files() {
 
     drop(svc);
     // Last-owner close reclaims the .service_lock file.
-    let lock_count_after_drop = fs::read_dir(env.root.join("services"))
-        .expect("read services")
+    let lock_count_after_drop = fs::read_dir(env.root.join("services").join(".service_locks"))
+        .expect("read service_locks")
         .flatten()
         .filter(|e| {
             e.file_name()
@@ -3337,8 +3339,8 @@ fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
     #[cfg(feature = "dev_permissions")]
     const EXPECTED_LOCK_MODE: u32 = 0o666;
 
-    let lock_files: Vec<_> = fs::read_dir(env.root.join("services"))
-        .expect("read services dir")
+    let lock_files: Vec<_> = fs::read_dir(env.root.join("services").join(".service_locks"))
+        .expect("read service_locks dir")
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -3370,8 +3372,8 @@ fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
     }
     drop(services);
 
-    let remaining_locks = fs::read_dir(env.root.join("services"))
-        .expect("read services dir after drop")
+    let remaining_locks = fs::read_dir(env.root.join("services").join(".service_locks"))
+        .expect("read service_locks dir after drop")
         .flatten()
         .filter(|e| {
             e.file_name()

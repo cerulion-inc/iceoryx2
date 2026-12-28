@@ -15,18 +15,21 @@
 //!
 //! ## Lock-file lifecycle & reclaim
 //!
-//! A `*.service_lock` file is unlinked only while holding its advisory lock, only when
-//! no corresponding `.service` file remains for that service hash (and the lock path still
-//! resolves to the locked regular-file inode), and always **before** unlocking. Any
-//! concurrent caller that opened the unlinked inode detects the inode/path mismatch after
-//! acquiring `flock`, unlocks, and retries with a bound so locking never splits across
-//! distinct inodes.
+//! A `*.service_lock` file lives in a dedicated `.service_locks` subdirectory under the
+//! service directory and is keyed by the full static config file name (prefix, hash, and
+//! static config storage suffix). It is unlinked only while holding its advisory lock,
+//! only when no corresponding static config file remains for that service identity (and
+//! the lock path still resolves to the locked regular-file inode), and always **before**
+//! unlocking. Any concurrent caller that opened the unlinked inode detects the inode/path
+//! mismatch after acquiring `flock`, unlocks, and retries with a bound so locking never
+//! splits across distinct inodes.
 //!
 //! Unlink-while-held runs on:
 //! - last-owner close (after `static_storage` drops, only if that close removed its own
 //!   `unique_service_id`),
 //! - dead-node cleanup (`remove_node_from_service`, including `Missing` and `Unfinished`
-//!   early returns), and
+//!   early returns),
+//! - force removal (`__internal_force_remove_service`), and
 //! - failed service creation.
 //!
 //! To recover lock files orphaned by crashes (for example, between creating the lock and
@@ -52,10 +55,15 @@ mod imp {
     use iceoryx2_bb_container::semantic_string::SemanticString;
     use iceoryx2_bb_posix::directory::{Directory, DirectoryCreateError};
     use iceoryx2_bb_posix::permission::Permission;
+    use iceoryx2_bb_system_types::file_name::FileName;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
     use std::fs::{File, OpenOptions, Permissions};
     use std::io::ErrorKind;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     #[cfg(not(feature = "dev_permissions"))]
@@ -72,6 +80,16 @@ mod imp {
     const MAX_IDENTITY_RETRIES: usize = 64;
     const MAX_ORPHAN_RECLAIM_DIR_ENTRIES: usize = 512;
     const MAX_ORPHAN_RECLAIM_ATTEMPTS: usize = 64;
+    const MAX_ORPHAN_SWEEP_CURSORS: usize = 256;
+    const LOCK_DIR_NAME: &str = ".service_locks";
+    const LOCK_FILE_SUFFIX: &str = ".service_lock";
+
+    type OrphanSweepKey = (PathBuf, Vec<u8>, Vec<u8>);
+
+    fn orphan_sweep_cursors() -> &'static Mutex<HashMap<OrphanSweepKey, usize>> {
+        static CURSORS: OnceLock<Mutex<HashMap<OrphanSweepKey, usize>>> = OnceLock::new();
+        CURSORS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
 
     #[derive(Debug)]
     pub(crate) struct ServiceLockGuard {
@@ -100,6 +118,10 @@ mod imp {
         }
     }
 
+    fn path_buf_from_bytes(bytes: &[u8]) -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+
     fn service_directory(
         config: &Config,
     ) -> Result<iceoryx2_bb_system_types::path::Path, ServiceLockError> {
@@ -113,21 +135,46 @@ mod imp {
         Ok(service_dir)
     }
 
-    const LOCK_FILE_SUFFIX: &str = ".service_lock";
-    const FALLBACK_LOCK_FILE_SUFFIX: &str = ".service_lock.lock";
-
-    fn lock_file_suffix(config: &Config) -> &'static str {
-        if config
-            .global
-            .service
-            .static_config_storage_suffix
-            .as_bytes()
-            == LOCK_FILE_SUFFIX.as_bytes()
-        {
-            FALLBACK_LOCK_FILE_SUFFIX
-        } else {
-            LOCK_FILE_SUFFIX
+    fn lock_directory(
+        config: &Config,
+    ) -> Result<iceoryx2_bb_system_types::path::Path, ServiceLockError> {
+        let mut lock_dir = service_directory(config)?;
+        let dir_name =
+            FileName::new(LOCK_DIR_NAME.as_bytes()).map_err(|_| ServiceLockError::InternalError)?;
+        if lock_dir.add_path_entry(&dir_name.into()).is_err() {
+            return Err(ServiceLockError::InternalError);
         }
+        Ok(lock_dir)
+    }
+
+    fn service_file_name_from_parts(prefix: &[u8], hash_bytes: &[u8], suffix: &[u8]) -> Vec<u8> {
+        let mut name = Vec::with_capacity(prefix.len() + hash_bytes.len() + suffix.len());
+        name.extend_from_slice(prefix);
+        name.extend_from_slice(hash_bytes);
+        name.extend_from_slice(suffix);
+        name
+    }
+
+    fn lock_file_name_from_parts(prefix: &[u8], hash_bytes: &[u8], suffix: &[u8]) -> Vec<u8> {
+        let mut name = service_file_name_from_parts(prefix, hash_bytes, suffix);
+        name.extend_from_slice(LOCK_FILE_SUFFIX.as_bytes());
+        name
+    }
+
+    pub(super) fn build_lock_and_service_paths_from_bytes(
+        service_dir: &[u8],
+        prefix: &[u8],
+        hash_bytes: &[u8],
+        suffix: &[u8],
+    ) -> (PathBuf, PathBuf) {
+        let service_dir_path = path_buf_from_bytes(service_dir);
+        let lock_dir_path = service_dir_path.join(LOCK_DIR_NAME);
+        let lock_name = lock_file_name_from_parts(prefix, hash_bytes, suffix);
+        let service_name = service_file_name_from_parts(prefix, hash_bytes, suffix);
+        (
+            lock_dir_path.join(OsStr::from_bytes(&lock_name)),
+            service_dir_path.join(OsStr::from_bytes(&service_name)),
+        )
     }
 
     fn lock_file_path(
@@ -135,24 +182,32 @@ mod imp {
         service_hash: &ServiceHash,
     ) -> Result<PathBuf, ServiceLockError> {
         let service_dir = service_directory(config)?;
-        let mut dir = PathBuf::from(service_dir.to_string());
-        dir.push(format!(
-            "{}{}{}",
-            config.global.prefix,
-            service_hash.as_str(),
-            lock_file_suffix(config)
-        ));
-        Ok(dir)
+        let (lock_path, _) = build_lock_and_service_paths_from_bytes(
+            service_dir.as_bytes(),
+            config.global.prefix.as_bytes(),
+            service_hash.as_str().as_bytes(),
+            config
+                .global
+                .service
+                .static_config_storage_suffix
+                .as_bytes(),
+        );
+        Ok(lock_path)
     }
 
-    fn service_file_path(config: &Config, hash_str: &str) -> Result<PathBuf, ServiceLockError> {
+    fn service_file_path(config: &Config, hash_bytes: &[u8]) -> Result<PathBuf, ServiceLockError> {
         let service_dir = service_directory(config)?;
-        let mut dir = PathBuf::from(service_dir.to_string());
-        dir.push(format!(
-            "{}{}{}",
-            config.global.prefix, hash_str, config.global.service.static_config_storage_suffix
-        ));
-        Ok(dir)
+        let (_, service_path) = build_lock_and_service_paths_from_bytes(
+            service_dir.as_bytes(),
+            config.global.prefix.as_bytes(),
+            hash_bytes,
+            config
+                .global
+                .service
+                .static_config_storage_suffix
+                .as_bytes(),
+        );
+        Ok(service_path)
     }
 
     fn service_file_absent(service_path: &Path) -> bool {
@@ -169,12 +224,12 @@ mod imp {
         }
     }
 
-    fn ensure_service_directory(config: &Config) -> Result<(), ServiceLockError> {
-        let service_dir = service_directory(config)?;
+    fn ensure_lock_directory(config: &Config) -> Result<(), ServiceLockError> {
+        let lock_dir = lock_directory(config)?;
 
-        match Directory::does_exist(&service_dir) {
+        match Directory::does_exist(&lock_dir) {
             Ok(true) => Ok(()),
-            Ok(false) => match Directory::create(&service_dir, SERVICE_DIR_PERMISSIONS) {
+            Ok(false) => match Directory::create(&lock_dir, SERVICE_DIR_PERMISSIONS) {
                 Ok(_) | Err(DirectoryCreateError::DirectoryAlreadyExists) => Ok(()),
                 Err(DirectoryCreateError::InsufficientPermissions) => {
                     Err(ServiceLockError::InsufficientPermissions)
@@ -224,7 +279,7 @@ mod imp {
                 return Ok(file);
             }
 
-            ensure_service_directory(config)?;
+            ensure_lock_directory(config)?;
 
             match OpenOptions::new()
                 .read(true)
@@ -311,7 +366,7 @@ mod imp {
                 return Ok(Self::unlocked());
             }
             let path = lock_file_path(config, service_hash)?;
-            let service_path = service_file_path(config, service_hash.as_str())?;
+            let service_path = service_file_path(config, service_hash.as_str().as_bytes())?;
 
             for _ in 0..MAX_IDENTITY_RETRIES {
                 let file = open_lock_file(config, &path)?;
@@ -345,7 +400,7 @@ mod imp {
                 return Ok(Self::unlocked());
             }
             let path = lock_file_path(config, service_hash)?;
-            let service_path = service_file_path(config, service_hash.as_str())?;
+            let service_path = service_file_path(config, service_hash.as_str().as_bytes())?;
             let start = Instant::now();
             let mut file = open_lock_file_with_timeout(config, &path, start, timeout)?;
             loop {
@@ -386,61 +441,115 @@ mod imp {
         let Ok(service_dir) = service_directory(config) else {
             return;
         };
-        let service_dir_path = PathBuf::from(service_dir.to_string());
-        let Ok(entries) = std::fs::read_dir(&service_dir_path) else {
-            return;
-        };
-
-        let Ok(prefix) = core::str::from_utf8(config.global.prefix.as_bytes()) else {
-            return;
-        };
-        let lock_suffix = lock_file_suffix(config);
-        let Ok(service_suffix) = core::str::from_utf8(
+        reclaim_orphan_service_locks_from_bytes(
+            service_dir.as_bytes(),
+            config.global.prefix.as_bytes(),
             config
                 .global
                 .service
                 .static_config_storage_suffix
                 .as_bytes(),
-        ) else {
+        );
+    }
+
+    pub(super) fn reclaim_orphan_service_locks_from_bytes(
+        service_dir: &[u8],
+        prefix_bytes: &[u8],
+        service_suffix_bytes: &[u8],
+    ) {
+        let service_dir_path = path_buf_from_bytes(service_dir);
+        let lock_dir_path = service_dir_path.join(LOCK_DIR_NAME);
+        let Ok(entries) = std::fs::read_dir(&lock_dir_path) else {
             return;
         };
+        let lock_suffix_bytes = LOCK_FILE_SUFFIX.as_bytes();
 
+        let key: OrphanSweepKey = (
+            lock_dir_path.clone(),
+            prefix_bytes.to_vec(),
+            service_suffix_bytes.to_vec(),
+        );
+        let cursor = orphan_sweep_cursors()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied())
+            .unwrap_or(0);
+
+        let mut skipped = 0usize;
+        let mut inspected = 0usize;
         let mut attempts = 0usize;
-        for entry in entries.take(MAX_ORPHAN_RECLAIM_DIR_ENTRIES).flatten() {
-            if attempts >= MAX_ORPHAN_RECLAIM_ATTEMPTS {
+        let mut removed = 0usize;
+        let mut hit_bound = false;
+
+        for entry in entries {
+            if skipped < cursor {
+                skipped += 1;
+                continue;
+            }
+            if inspected >= MAX_ORPHAN_RECLAIM_DIR_ENTRIES
+                || attempts >= MAX_ORPHAN_RECLAIM_ATTEMPTS
+            {
+                hit_bound = true;
                 break;
             }
+            inspected += 1;
+
+            let Ok(entry) = entry else {
+                continue;
+            };
             let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
+            let name_bytes = file_name.as_bytes();
+            let Some(after_prefix) = name_bytes.strip_prefix(prefix_bytes) else {
                 continue;
             };
-            let Some(rest) = name.strip_prefix(prefix) else {
+            let Some(without_lock_suffix) = after_prefix.strip_suffix(lock_suffix_bytes) else {
                 continue;
             };
-            let Some(hash_str) = rest.strip_suffix(lock_suffix) else {
+            let Some(hash_bytes) = without_lock_suffix.strip_suffix(service_suffix_bytes) else {
                 continue;
             };
-            if hash_str.is_empty() {
+            if hash_bytes.is_empty() {
                 continue;
             }
 
-            let service_path = service_dir_path.join(format!("{prefix}{hash_str}{service_suffix}"));
+            let mut service_name =
+                Vec::with_capacity(prefix_bytes.len() + without_lock_suffix.len());
+            service_name.extend_from_slice(prefix_bytes);
+            service_name.extend_from_slice(without_lock_suffix);
+            let service_path = service_dir_path.join(OsStr::from_bytes(&service_name));
             if !service_file_absent(&service_path) {
                 continue;
             }
 
             attempts += 1;
-            let lock_path = service_dir_path.join(name);
+            let lock_path = lock_dir_path.join(&file_name);
             let Ok(Some(file)) = open_existing_lock_file(&lock_path) else {
                 continue;
             };
             if file.try_lock().is_ok() {
                 if matches!(verify_locked_file_identity(&lock_path, &file), Ok(true))
                     && service_file_absent(&service_path)
+                    && std::fs::remove_file(&lock_path).is_ok()
                 {
-                    let _ = std::fs::remove_file(&lock_path);
+                    removed += 1;
                 }
                 let _ = file.unlock();
+            }
+        }
+
+        let next_cursor = if hit_bound {
+            cursor.saturating_add(inspected.saturating_sub(removed))
+        } else {
+            0
+        };
+        if let Ok(mut map) = orphan_sweep_cursors().lock() {
+            if next_cursor == 0 {
+                map.remove(&key);
+            } else {
+                if map.len() >= MAX_ORPHAN_SWEEP_CURSORS && !map.contains_key(&key) {
+                    map.clear();
+                }
+                map.insert(key, next_cursor);
             }
         }
     }
@@ -501,6 +610,7 @@ mod tests {
     use alloc::sync::Arc;
     use core::time::Duration;
     use iceoryx2_bb_concurrency::atomic::{AtomicUsize, Ordering};
+    use iceoryx2_bb_container::semantic_string::SemanticString;
     use std::path::PathBuf;
     use std::sync::Barrier;
 
@@ -616,9 +726,9 @@ mod tests {
             "expected substantial successful acquisitions"
         );
 
-        let services_dir = root.join("services");
-        let remaining_locks = std::fs::read_dir(&services_dir)
-            .expect("read services dir")
+        let locks_dir = root.join("services").join(".service_locks");
+        let remaining_locks = std::fs::read_dir(&locks_dir)
+            .expect("read locks dir")
             .flatten()
             .filter(|e| {
                 e.file_name()
@@ -631,6 +741,115 @@ mod tests {
             remaining_locks, 0,
             "expected 0 .service_lock files remaining after churn"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unicode_root_prefix_and_suffix_lock_and_orphan_sweep_work() {
+        let root = std::env::temp_dir().join(format!("iox2_café_lock_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let services_dir = root.join("services");
+        let locks_dir = services_dir.join(".service_locks");
+        std::fs::create_dir_all(&locks_dir).expect("create unicode locks dir");
+
+        let name = ServiceName::new("service_lock/unit/unicode").unwrap();
+        let hash = ServiceHash::new::<<ipc::Service as crate::service::Service>::ServiceNameHasher>(
+            &name,
+            MessagingPattern::PublishSubscribe,
+        );
+
+        let service_dir_bytes = services_dir.to_str().unwrap().as_bytes();
+        let prefix_bytes = "prê_".as_bytes();
+        let suffix_bytes = ".sérv".as_bytes();
+
+        let (lock_path, service_path) = super::imp::build_lock_and_service_paths_from_bytes(
+            service_dir_bytes,
+            prefix_bytes,
+            hash.as_str().as_bytes(),
+            suffix_bytes,
+        );
+
+        let expected_lock = locks_dir.join(format!("prê_{}.sérv.service_lock", hash.as_str()));
+        let expected_service = services_dir.join(format!("prê_{}.sérv", hash.as_str()));
+        assert_eq!(lock_path, expected_lock);
+        assert_eq!(service_path, expected_service);
+
+        // Create an orphan lock at the raw-byte Unicode path and ensure the sweep reclaims it.
+        std::fs::write(&lock_path, b"").expect("create unicode orphan lock");
+        assert!(lock_path.exists());
+
+        super::imp::reclaim_orphan_service_locks_from_bytes(
+            service_dir_bytes,
+            prefix_bytes,
+            suffix_bytes,
+        );
+        assert!(
+            !lock_path.exists(),
+            "orphan sweep should reclaim raw-byte Unicode lock file {:?}",
+            lock_path
+        );
+
+        // When the corresponding Unicode static service file exists, the lock must NOT be reclaimed.
+        std::fs::write(&service_path, b"live").expect("create unicode service file");
+        std::fs::write(&lock_path, b"").expect("create unicode live lock");
+        super::imp::reclaim_orphan_service_locks_from_bytes(
+            service_dir_bytes,
+            prefix_bytes,
+            suffix_bytes,
+        );
+        assert!(
+            lock_path.exists(),
+            "orphan sweep must preserve Unicode lock when corresponding service file exists"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphan_sweep_advances_cursor_past_more_than_512_non_deletable_entries() {
+        let (root, config) = test_config("cursor_advance");
+        let services_dir = root.join("services");
+        let locks_dir = services_dir.join(".service_locks");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let prefix = core::str::from_utf8(config.global.prefix.as_bytes()).unwrap();
+        const LIVE_COUNT: usize = 600;
+        for i in 0..LIVE_COUNT {
+            let hash_like = format!("live_{i:04}");
+            std::fs::write(
+                services_dir.join(format!("{prefix}{hash_like}.service")),
+                b"live",
+            )
+            .expect("write live service");
+            std::fs::write(
+                locks_dir.join(format!("{prefix}{hash_like}.service.service_lock")),
+                b"",
+            )
+            .expect("write live lock");
+        }
+
+        let orphan_lock = locks_dir.join(format!("{prefix}tail_orphan.service.service_lock"));
+        std::fs::write(&orphan_lock, b"").expect("write tail orphan lock");
+
+        let mut reclaimed = false;
+        for _ in 0..4 {
+            reclaim_orphan_service_locks::<ipc::Service>(&config);
+            if !orphan_lock.exists() {
+                reclaimed = true;
+                break;
+            }
+        }
+        assert!(
+            reclaimed,
+            "resumable orphan sweep should advance past >512 live entries and reclaim tail orphan"
+        );
+
+        let remaining_live = std::fs::read_dir(&locks_dir)
+            .expect("read locks dir")
+            .flatten()
+            .count();
+        assert_eq!(remaining_live, LIVE_COUNT);
 
         let _ = std::fs::remove_dir_all(&root);
     }

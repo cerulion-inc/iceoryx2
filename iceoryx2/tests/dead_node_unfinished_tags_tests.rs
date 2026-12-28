@@ -14,13 +14,13 @@
 
 use iceoryx2_bb_concurrency::atomic::AtomicUsize;
 use iceoryx2_bb_concurrency::atomic::Ordering;
-use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iceoryx2::config::Config;
 use iceoryx2::node::{Node, NodeBuilder, NodeState};
@@ -103,36 +103,34 @@ int chmod(const char *pathname, mode_t m) {
 }
 "#;
 
-static SHIM_SO_PATH: OnceLock<PathBuf> = OnceLock::new();
 #[allow(clippy::disallowed_types)]
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
-fn shim_so() -> &'static Path {
-    SHIM_SO_PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("iox2_ut_shim_{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create shim dir");
-        let c_path = dir.join("shim.c");
-        let so_path = dir.join("shim.so");
-        fs::write(&c_path, SHIM_C_SOURCE).expect("write shim.c");
-        let status = Command::new("cc")
-            .args([
-                "-shared",
-                "-fPIC",
-                "-O2",
-                "-o",
-                so_path.to_str().unwrap(),
-                c_path.to_str().unwrap(),
-                "-ldl",
-            ])
-            .status()
-            .expect("invoke cc");
-        assert!(status.success(), "cc failed to compile unfinished-tag shim");
-        so_path
-    })
+fn create_private_temp_dir(label: &str) -> PathBuf {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("iox2_ut_{label}_{pid}_{nanos}_{id}"));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let _ = fs::set_permissions(&dir, Permissions::from_mode(0o700));
+                return dir;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+        }
+    }
+    panic!("failed to create unique private temp dir for {label}");
 }
 
 struct TestEnv {
     root: PathBuf,
+    shim_dir: OnceLock<PathBuf>,
     prefix: String,
     service_name: String,
 }
@@ -141,14 +139,37 @@ impl TestEnv {
     fn new(tag: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let root = std::env::temp_dir().join(format!("iox2_ut_{tag}_{pid}_{id}"));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp root");
+        let root = create_private_temp_dir(tag);
         Self {
             root,
+            shim_dir: OnceLock::new(),
             prefix: format!("ut_{pid}_{id}_"),
             service_name: format!("ut_svc_{tag}_{id}"),
         }
+    }
+
+    fn shim_so(&self) -> PathBuf {
+        let dir = self.shim_dir.get_or_init(|| {
+            let dir = create_private_temp_dir("shim");
+            let c_path = dir.join("shim.c");
+            let so_path = dir.join("shim.so");
+            fs::write(&c_path, SHIM_C_SOURCE).expect("write shim.c");
+            let status = Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    "-o",
+                    so_path.to_str().unwrap(),
+                    c_path.to_str().unwrap(),
+                    "-ldl",
+                ])
+                .status()
+                .expect("invoke cc");
+            assert!(status.success(), "cc failed to compile unfinished-tag shim");
+            dir
+        });
+        dir.join("shim.so")
     }
 
     fn build_config(root: &Path, prefix: &str) -> Config {
@@ -179,7 +200,7 @@ impl TestEnv {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let (Some(suf), Some(act)) = (shim_suffix, shim_action) {
-            cmd.env("LD_PRELOAD", shim_so())
+            cmd.env("LD_PRELOAD", self.shim_so())
                 .env("IOX2_UT_SHIM_PREFIX", &self.prefix)
                 .env("IOX2_UT_SHIM_SUFFIX", suf)
                 .env("IOX2_UT_SHIM_ACTION", act);
@@ -225,6 +246,9 @@ impl TestEnv {
 impl Drop for TestEnv {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        if let Some(dir) = self.shim_dir.get() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
