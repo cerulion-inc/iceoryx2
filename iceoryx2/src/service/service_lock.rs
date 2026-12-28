@@ -79,6 +79,23 @@ mod imp {
         Ok(service_dir)
     }
 
+    const LOCK_FILE_SUFFIX: &str = ".service_lock";
+    const FALLBACK_LOCK_FILE_SUFFIX: &str = ".service_lock.lock";
+
+    fn lock_file_suffix(config: &Config) -> &'static str {
+        if config
+            .global
+            .service
+            .static_config_storage_suffix
+            .as_bytes()
+            == LOCK_FILE_SUFFIX.as_bytes()
+        {
+            FALLBACK_LOCK_FILE_SUFFIX
+        } else {
+            LOCK_FILE_SUFFIX
+        }
+    }
+
     fn lock_file_path(
         config: &Config,
         service_hash: &ServiceHash,
@@ -86,9 +103,10 @@ mod imp {
         let service_dir = service_directory(config)?;
         let mut dir = PathBuf::from(service_dir.to_string());
         dir.push(format!(
-            "{}{}.service_lock",
+            "{}{}{}",
             config.global.prefix,
-            service_hash.as_str()
+            service_hash.as_str(),
+            lock_file_suffix(config)
         ));
         Ok(dir)
     }
