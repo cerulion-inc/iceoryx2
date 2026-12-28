@@ -66,15 +66,31 @@ mod imp {
         }
     }
 
-    fn lock_file_path(config: &Config, service_hash: &ServiceHash) -> PathBuf {
-        let mut dir = PathBuf::from(config.global.root_path().to_string());
-        dir.push(config.global.service.directory.to_string());
+    fn service_directory(
+        config: &Config,
+    ) -> Result<iceoryx2_bb_system_types::path::Path, ServiceLockError> {
+        let mut service_dir = *config.global.root_path();
+        if service_dir
+            .add_path_entry(&config.global.service.directory)
+            .is_err()
+        {
+            return Err(ServiceLockError::InternalError);
+        }
+        Ok(service_dir)
+    }
+
+    fn lock_file_path(
+        config: &Config,
+        service_hash: &ServiceHash,
+    ) -> Result<PathBuf, ServiceLockError> {
+        let service_dir = service_directory(config)?;
+        let mut dir = PathBuf::from(service_dir.to_string());
         dir.push(format!(
             "{}{}.service_lock",
             config.global.prefix,
             service_hash.as_str()
         ));
-        dir
+        Ok(dir)
     }
 
     fn map_io_err(err: std::io::Error) -> ServiceLockError {
@@ -85,13 +101,7 @@ mod imp {
     }
 
     fn ensure_service_directory(config: &Config) -> Result<(), ServiceLockError> {
-        let mut service_dir = *config.global.root_path();
-        if service_dir
-            .add_path_entry(&config.global.service.directory)
-            .is_err()
-        {
-            return Err(ServiceLockError::InternalError);
-        }
+        let service_dir = service_directory(config)?;
 
         match Directory::does_exist(&service_dir) {
             Ok(true) => Ok(()),
@@ -182,7 +192,7 @@ mod imp {
             if !S::__internal_uses_filesystem_service_lock() {
                 return Ok(Self::unlocked());
             }
-            let path = lock_file_path(config, service_hash);
+            let path = lock_file_path(config, service_hash)?;
 
             for _ in 0..MAX_IDENTITY_RETRIES {
                 let file = open_lock_file(config, &path)?;
@@ -211,7 +221,7 @@ mod imp {
             if !S::__internal_uses_filesystem_service_lock() {
                 return Ok(Self::unlocked());
             }
-            let path = lock_file_path(config, service_hash);
+            let path = lock_file_path(config, service_hash)?;
             let mut file = open_lock_file(config, &path)?;
             let start = Instant::now();
             loop {
