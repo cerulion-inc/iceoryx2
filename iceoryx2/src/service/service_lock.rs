@@ -29,6 +29,7 @@ mod imp {
     use super::ServiceLockError;
     use crate::{config::Config, service::Service, service::service_hash::ServiceHash};
     use core::time::Duration;
+    use iceoryx2_bb_container::semantic_string::SemanticString;
     use iceoryx2_bb_posix::directory::{Directory, DirectoryCreateError};
     use iceoryx2_bb_posix::permission::Permission;
     use std::fs::{File, OpenOptions, Permissions};
