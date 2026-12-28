@@ -920,7 +920,7 @@ pub mod internal {
                     return remove_service_tag();
                 }
                 Ok(StaticServiceConfigState::Unfinished) => {
-                    #[cfg(feature = "std")]
+                    #[cfg(all(unix, feature = "std"))]
                     {
                         if !S::__internal_uses_filesystem_service_lock() {
                             warn!(from origin,
@@ -930,7 +930,6 @@ pub mod internal {
                         let static_storage_config =
                             config_scheme::static_config_storage_config::<S>(config);
                         let name = static_config_name(service_hash);
-                        #[cfg(unix)]
                         let Some(initial_id) =
                             unfinished_static_service_identity::<S>(&static_storage_config, &name)
                         else {
@@ -959,17 +958,10 @@ pub mod internal {
                                     "{msg} since the static service config could not be read. [{e:?}]");
                             }
                         }
-                        #[cfg(unix)]
+                        if unfinished_static_service_identity::<S>(&static_storage_config, &name)
+                            != Some(initial_id)
                         {
-                            let Some(latest_id) = unfinished_static_service_identity::<S>(
-                                &static_storage_config,
-                                &name,
-                            ) else {
-                                return Ok(false);
-                            };
-                            if latest_id != initial_id {
-                                return Ok(false);
-                            }
+                            return Ok(false);
                         }
                         // The function that deletes the file is marked `unsafe` because nobody may be
                         // using the topic. We call it only while holding the topic's lock, after
@@ -993,13 +985,10 @@ pub mod internal {
                             }
                         }
                     }
-                    #[cfg(not(feature = "std"))]
+                    #[cfg(not(all(unix, feature = "std")))]
                     {
-                        // On `no_std` targets, no safe cross-process single-file service lock is
-                        // available, so unfinished static service files are not removed here.
-                        // Preserve the pre-change dead-node cleanup behavior: leave the unfinished
-                        // static service file untouched and remove the dead node's service tag so
-                        // the dead node is not retained.
+                        // Without the per-service lock an unfinished static service file cannot be
+                        // removed safely. Leave it untouched and only remove the service tag.
                         warn!(from origin, "Trying to remove node {} from non-existing service {}",
                             node_id, service_hash);
                         return remove_service_tag();
@@ -1227,7 +1216,7 @@ fn service_tag_config_for_node<S: Service>(
     )
 }
 
-#[cfg(all(feature = "std", unix))]
+#[cfg(all(unix, feature = "std"))]
 fn unfinished_static_service_identity<S: Service>(
     static_storage_config: &<S::StaticStorage as NamedConceptMgmt>::Configuration,
     name: &FileName,

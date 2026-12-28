@@ -1153,14 +1153,14 @@ impl<Service: service::Service> Drop for SharedNodeState<Service> {
                 self.blocking_cleanup_dead_nodes(Duration::ZERO);
             }
 
-            if any_deferred_failed {
+            if any_deferred_failed
+                && let Some(token) = self.monitoring_token.get_mut().take()
+                && token.relinquish()
+            {
+                self.details_storage.release_ownership();
                 warn!(from self,
                     "Preserving node {:?} monitoring and service tag files so dead-node cleanup can reclaim an orphaned static service file once the service lock is released.",
                     self.id);
-                self.details_storage.release_ownership();
-                if let Some(token) = self.monitoring_token.get_mut().take() {
-                    token.relinquish();
-                }
             } else {
                 warn!(from self, when remove_node::<Service>(self.id, config, false),
                     "Unable to remove node resources.");

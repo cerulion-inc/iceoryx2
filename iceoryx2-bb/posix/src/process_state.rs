@@ -673,28 +673,22 @@ struct StateFiles {
 impl StateFiles {
     fn release_without_removing(&mut self) {
         let msg = "Unable to release state files";
-        match PROCESS_STATE_TRACKING.lock() {
-            Ok(mut lock_guard) => {
-                if let Some(path) = self.state.as_ref().and_then(|f| f.path())
-                    && let Some(entry) = lock_guard.get_mut(path)
-                {
-                    if !entry.owned_by_process {
-                        lock_guard.remove(path);
-                    } else {
-                        entry.state = ProcessState::Dead;
-                    }
-                }
-            }
-            Err(e) => {
-                warn!(from self, "{msg} since the global process state tracker mutex could not be locked. [{e:?}]");
-            }
-        }
+        let state_path = self.state.as_ref().and_then(|f| f.path()).cloned();
+        // Must be held until all files are closed. Closing them releases every lock this process
+        // holds on them, including the lock of a ProcessCleaner created in the meantime.
+        let mut lock_guard = fatal_panic!(from self, when PROCESS_STATE_TRACKING.lock(),
+            "This should never happen. {msg} since the global mutex could not be locked.");
 
         for file in [&mut self.state, &mut self.owner_lock, &mut self.context] {
             if let Some(f) = file.take() {
                 f.release_ownership();
-                drop(f);
             }
+        }
+
+        // The files can be removed by another process which cannot update this tracker, therefore
+        // the state must be derived from the files from now on.
+        if let Some(path) = &state_path {
+            lock_guard.remove(path);
         }
     }
 }

@@ -193,8 +193,9 @@ impl NamedConcept for Token {
 }
 
 impl MonitoringToken for Token {
-    fn relinquish(self) {
+    fn relinquish(self) -> bool {
         self.guard.relinquish();
+        true
     }
 }
 

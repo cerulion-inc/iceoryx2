@@ -689,3 +689,30 @@ pub fn relinquish_releases_lock_and_retains_files_for_cleaner() {
     assert_that!(File::does_exist(&context_path).unwrap(), eq false);
     assert_that!(monitor.state(), eq Ok(ProcessState::DoesNotExist));
 }
+
+#[test]
+pub fn relinquished_guard_can_be_recreated_after_external_removal() {
+    create_test_directory();
+    let path = generate_file_path();
+    let mut owner_lock_path = path;
+    owner_lock_path.push_bytes(b"_owner_lock").unwrap();
+    let mut context_path = path;
+    context_path.push_bytes(b"_context").unwrap();
+
+    let monitor = ProcessMonitor::new(&path).unwrap();
+    ProcessGuardBuilder::new()
+        .create(&path)
+        .unwrap()
+        .relinquish();
+    assert_that!(monitor.state(), eq Ok(ProcessState::Dead));
+
+    // another process removes the files without touching the tracker of this process
+    for file in [&path, &owner_lock_path, &context_path] {
+        assert_that!(File::remove(file).unwrap(), eq true);
+    }
+    assert_that!(monitor.state(), eq Ok(ProcessState::DoesNotExist));
+
+    let guard = ProcessGuardBuilder::new().create(&path);
+    assert_that!(guard, is_ok);
+    assert_that!(monitor.state(), eq Ok(ProcessState::Alive));
+}

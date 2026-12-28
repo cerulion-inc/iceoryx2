@@ -17,28 +17,23 @@
 //! while processes may still open it by path would split locking across distinct inodes.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
+#[cfg_attr(not(all(unix, feature = "std")), allow(dead_code))]
 pub(crate) enum ServiceLockError {
     Busy,
     InsufficientPermissions,
     InternalError,
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(unix, feature = "std"))]
 mod imp {
     use super::ServiceLockError;
     use crate::{config::Config, service::Service, service::service_hash::ServiceHash};
     use core::time::Duration;
     use iceoryx2_bb_posix::directory::{Directory, DirectoryCreateError};
     use iceoryx2_bb_posix::permission::Permission;
-    #[cfg(unix)]
-    use std::fs::Permissions;
-    use std::fs::{File, OpenOptions};
+    use std::fs::{File, OpenOptions, Permissions};
     use std::io::ErrorKind;
-    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    #[cfg(windows)]
-    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
@@ -48,19 +43,11 @@ mod imp {
     #[cfg(feature = "dev_permissions")]
     const SERVICE_DIR_PERMISSIONS: Permission = Permission::ALL;
 
-    #[cfg(all(unix, not(feature = "dev_permissions")))]
+    #[cfg(not(feature = "dev_permissions"))]
     const LOCK_FILE_MODE: u32 = 0o600;
-    #[cfg(all(unix, feature = "dev_permissions"))]
+    #[cfg(feature = "dev_permissions")]
     const LOCK_FILE_MODE: u32 = 0o666;
 
-    // Omit FILE_SHARE_DELETE on Windows so the lock file cannot be unlinked or renamed
-    // while any process holds it open.
-    #[cfg(windows)]
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    #[cfg(windows)]
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-
-    #[cfg(unix)]
     const MAX_IDENTITY_RETRIES: usize = 8;
 
     #[derive(Debug)]
@@ -130,19 +117,11 @@ mod imp {
             return Err(ServiceLockError::InternalError);
         }
 
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(not(unix))]
-        opts.write(true);
-        #[cfg(windows)]
-        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-
-        let file = opts.open(path).map_err(map_io_err)?;
+        let file = File::open(path).map_err(map_io_err)?;
         let fstat = file.metadata().map_err(map_io_err)?;
         if !fstat.file_type().is_file() {
             return Err(ServiceLockError::InternalError);
         }
-        #[cfg(unix)]
         if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
             return Err(ServiceLockError::InternalError);
         }
@@ -157,16 +136,14 @@ mod imp {
 
         ensure_service_directory(config)?;
 
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(LOCK_FILE_MODE);
-        #[cfg(windows)]
-        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-
-        match opts.open(path) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(LOCK_FILE_MODE)
+            .open(path)
+        {
             Ok(file) => {
-                #[cfg(unix)]
                 let _ = file.set_permissions(Permissions::from_mode(LOCK_FILE_MODE));
                 Ok(file)
             }
@@ -177,7 +154,6 @@ mod imp {
         }
     }
 
-    #[cfg(unix)]
     fn verify_locked_file_identity(path: &Path, file: &File) -> Result<bool, ServiceLockError> {
         let fstat = file.metadata().map_err(map_io_err)?;
         let lstat = match std::fs::symlink_metadata(path) {
@@ -208,7 +184,6 @@ mod imp {
             }
             let path = lock_file_path(config, service_hash);
 
-            #[cfg(unix)]
             for _ in 0..MAX_IDENTITY_RETRIES {
                 let file = open_lock_file(config, &path)?;
                 match file.try_lock() {
@@ -225,21 +200,7 @@ mod imp {
                     Err(std::fs::TryLockError::Error(e)) => return Err(map_io_err(e)),
                 }
             }
-            #[cfg(unix)]
-            return Err(ServiceLockError::InternalError);
-
-            #[cfg(not(unix))]
-            {
-                let file = open_lock_file(config, &path)?;
-                match file.try_lock() {
-                    Ok(()) => Ok(Self {
-                        file: Some(file),
-                        owner_pid: std::process::id(),
-                    }),
-                    Err(std::fs::TryLockError::WouldBlock) => Err(ServiceLockError::Busy),
-                    Err(std::fs::TryLockError::Error(e)) => Err(map_io_err(e)),
-                }
-            }
+            Err(ServiceLockError::InternalError)
         }
 
         pub(crate) fn try_lock_with_timeout<S: Service>(
@@ -251,13 +212,11 @@ mod imp {
                 return Ok(Self::unlocked());
             }
             let path = lock_file_path(config, service_hash);
-            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut file = open_lock_file(config, &path)?;
             let start = Instant::now();
             loop {
                 match file.try_lock() {
                     Ok(()) => {
-                        #[cfg(unix)]
                         if !verify_locked_file_identity(&path, &file)? {
                             let _ = file.unlock();
                             if start.elapsed() >= timeout {
@@ -284,8 +243,8 @@ mod imp {
     }
 }
 
-/// `no_std` fallback: this is a no-op stub that provides no cross-process locking.
-#[cfg(not(feature = "std"))]
+/// Fallback without `unix` and `std`: a no-op stub that provides no cross-process locking.
+#[cfg(not(all(unix, feature = "std")))]
 mod imp {
     use super::ServiceLockError;
     use crate::{config::Config, service::Service, service::service_hash::ServiceHash};

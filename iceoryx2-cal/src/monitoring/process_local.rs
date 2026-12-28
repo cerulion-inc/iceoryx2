@@ -237,7 +237,7 @@ impl NamedConcept for Token {
 }
 
 impl MonitoringToken for Token {
-    fn relinquish(mut self) {
+    fn relinquish(mut self) -> bool {
         let msg = "Failed to relinquish";
 
         match PROCESS_LOCAL_STORAGE.lock() {
@@ -258,6 +258,7 @@ impl MonitoringToken for Token {
         }
 
         self.is_relinquished = true;
+        true
     }
 }
 
