@@ -670,6 +670,35 @@ struct StateFiles {
     context: Option<File>,
 }
 
+impl StateFiles {
+    fn release_without_removing(&mut self) {
+        let msg = "Unable to release state files";
+        match PROCESS_STATE_TRACKING.lock() {
+            Ok(mut lock_guard) => {
+                if let Some(path) = self.state.as_ref().and_then(|f| f.path())
+                    && let Some(entry) = lock_guard.get_mut(path)
+                {
+                    if !entry.owned_by_process {
+                        lock_guard.remove(path);
+                    } else {
+                        entry.state = ProcessState::Dead;
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(from self, "{msg} since the global process state tracker mutex could not be locked. [{e:?}]");
+            }
+        }
+
+        for file in [&mut self.state, &mut self.owner_lock, &mut self.context] {
+            if let Some(f) = file.take() {
+                f.release_ownership();
+                drop(f);
+            }
+        }
+    }
+}
+
 impl Abandonable for StateFiles {
     unsafe fn abandon_in_place(mut this: NonNull<Self>) {
         let msg = "Unable to abandon state files";
@@ -842,6 +871,20 @@ impl ProcessGuard {
         };
 
         Ok(result)
+    }
+
+    /// Releases the monitoring lock without removing the underlying state files,
+    /// marking the process state as dead so stale resources can be cleaned up later.
+    /// Unlike [`Abandonable::abandon`], I/O errors are logged instead of panicking.
+    pub fn relinquish(mut self) {
+        let msg = "Unable to mark process state context as dead";
+        if let Some(context) = self.files.context.as_mut()
+            && let Err(e) = context.write_val_at(0, &UniqueProcessId::new_zeroed())
+        {
+            warn!(from self, "{msg} since the context file could not be overridden with zeros. [{e:?}]");
+        }
+
+        self.files.release_without_removing();
     }
 
     /// Returns the [`FilePath`] under which the underlying file is stored.

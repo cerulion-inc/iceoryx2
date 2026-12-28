@@ -18,8 +18,43 @@ use iceoryx2_bb_concurrency::atomic::{AtomicUsize, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Barrier;
+use std::sync::{Barrier, Condvar, Mutex};
 use std::time::Duration;
+
+struct Signal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Signal {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct NotifyOnDrop<'a>(&'a Signal);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -121,8 +156,8 @@ fn service_drop_lock_timeout_preserves_live_creator_service_file() {
         "expected 1 .service_tag file before drop"
     );
 
-    let lock_acquired = Barrier::new(2);
-    let drop_finished = Barrier::new(2);
+    let lock_acquired = Signal::new();
+    let drop_finished = Signal::new();
     let mut live_creator_identity = None;
 
     std::thread::scope(|s| {
@@ -133,6 +168,8 @@ fn service_drop_lock_timeout_preserves_live_creator_service_file() {
         let live_id_ref = &mut live_creator_identity;
 
         s.spawn(move || {
+            let _notify_acquired = NotifyOnDrop(lock_acquired_ref);
+
             // Hold the per-topic advisory lock as a concurrent live creator would.
             let lock_file = File::open(lock_path_ref).expect("open .service_lock");
             lock_file.lock().expect("acquire .service_lock");
@@ -152,7 +189,7 @@ fn service_drop_lock_timeout_preserves_live_creator_service_file() {
             assert_ne!(new_id, old_id, "replacement .service must have a new inode");
             *live_id_ref = Some(new_id);
 
-            lock_acquired_ref.wait();
+            lock_acquired_ref.notify();
             drop_finished_ref.wait();
 
             // While the live creator still holds .service_lock, its .service file must survive.
@@ -166,10 +203,11 @@ fn service_drop_lock_timeout_preserves_live_creator_service_file() {
             lock_file.unlock().expect("unlock .service_lock");
         });
 
+        let _notify_finished = NotifyOnDrop(&drop_finished);
         lock_acquired.wait();
         // Hits ServiceState::drop() -> NoMoreOwners -> try_lock_with_timeout -> Err(Busy).
         drop(svc);
-        drop_finished.wait();
+        drop_finished.notify();
     });
 
     assert_eq!(
@@ -238,8 +276,8 @@ fn service_drop_lock_timeout_with_original_service_file_cleans_up_on_node_drop()
     assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
     let lock_path = lock_files[0].clone();
 
-    let lock_acquired = Barrier::new(2);
-    let drop_finished = Barrier::new(2);
+    let lock_acquired = Signal::new();
+    let drop_finished = Signal::new();
 
     std::thread::scope(|s| {
         let lock_acquired_ref = &lock_acquired;
@@ -247,17 +285,19 @@ fn service_drop_lock_timeout_with_original_service_file_cleans_up_on_node_drop()
         let lock_path_ref = &lock_path;
 
         s.spawn(move || {
+            let _notify_acquired = NotifyOnDrop(lock_acquired_ref);
             let lock_file = File::open(lock_path_ref).expect("open .service_lock");
             lock_file.lock().expect("acquire .service_lock");
-            lock_acquired_ref.wait();
+            lock_acquired_ref.notify();
             drop_finished_ref.wait();
             lock_file.unlock().expect("unlock .service_lock");
         });
 
+        let _notify_finished = NotifyOnDrop(&drop_finished);
         lock_acquired.wait();
         // Original .service is untouched while lock is held -> timeout defers cleanup.
         drop(svc);
-        drop_finished.wait();
+        drop_finished.notify();
     });
 
     assert_eq!(
@@ -317,8 +357,8 @@ fn service_drop_lock_timeout_across_node_drop_preserves_node_record() {
     assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
     let lock_path = lock_files[0].clone();
 
-    let lock_acquired = Barrier::new(2);
-    let node_dropped = Barrier::new(2);
+    let lock_acquired = Signal::new();
+    let node_dropped = Signal::new();
 
     std::thread::scope(|s| {
         let lock_acquired_ref = &lock_acquired;
@@ -326,17 +366,19 @@ fn service_drop_lock_timeout_across_node_drop_preserves_node_record() {
         let lock_path_ref = &lock_path;
 
         s.spawn(move || {
+            let _notify_acquired = NotifyOnDrop(lock_acquired_ref);
             let lock_file = File::open(lock_path_ref).expect("open .service_lock");
             lock_file.lock().expect("acquire .service_lock");
-            lock_acquired_ref.wait();
+            lock_acquired_ref.notify();
             node_dropped_ref.wait();
             lock_file.unlock().expect("unlock .service_lock");
         });
 
+        let _notify_dropped = NotifyOnDrop(&node_dropped);
         lock_acquired.wait();
         drop(svc);
         drop(node);
-        node_dropped.wait();
+        node_dropped.notify();
     });
 
     assert_eq!(
@@ -421,27 +463,30 @@ fn service_drop_waiting_on_lock_does_not_block_other_service_creation_on_same_no
     );
     let lock1_path = lock_files[0].clone();
 
-    let lock_held = Barrier::new(2);
-    let svc2_created = Barrier::new(2);
-    let drop_started = Barrier::new(2);
+    let lock_held = Signal::new();
+    let svc2_created = Signal::new();
+    let drop_started = Signal::new();
 
     std::thread::scope(|s| {
         let lock_held_ref = &lock_held;
         let svc2_created_ref = &svc2_created;
         let lock1_path_ref = &lock1_path;
         s.spawn(move || {
+            let _notify_held = NotifyOnDrop(lock_held_ref);
             let lock_file = File::open(lock1_path_ref).expect("open svc1 .service_lock");
             lock_file.lock().expect("lock svc1 .service_lock");
-            lock_held_ref.wait();
+            lock_held_ref.notify();
             svc2_created_ref.wait();
             lock_file.unlock().expect("unlock svc1 .service_lock");
         });
 
+        let _notify_svc2_created = NotifyOnDrop(&svc2_created);
         lock_held.wait();
 
         let drop_started_ref = &drop_started;
         let dropper = s.spawn(move || {
-            drop_started_ref.wait();
+            let _notify_started = NotifyOnDrop(drop_started_ref);
+            drop_started_ref.notify();
             drop(svc1);
         });
 
@@ -450,19 +495,21 @@ fn service_drop_waiting_on_lock_does_not_block_other_service_creation_on_same_no
 
         // Creating an unrelated service on the same node must not block on svc1's lock timeout.
         let start = std::time::Instant::now();
-        let svc2 = node
+        let svc2_res = node
             .service_builder(&svc2_name)
             .publish_subscribe::<u64>()
-            .create()
-            .expect("create svc2 while svc1 drop waits on its service lock");
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "creating svc2 waited on registered_services mutex held by svc1 drop ({:?})",
-            start.elapsed()
-        );
+            .create();
+        let elapsed = start.elapsed();
 
-        svc2_created.wait();
+        // Release the lock-holder thread before asserting so any failure cannot hang the scope.
+        svc2_created.notify();
         dropper.join().expect("join dropper");
+
+        let svc2 = svc2_res.expect("create svc2 while svc1 drop waits on its service lock");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "creating svc2 waited on registered_services mutex held by svc1 drop ({elapsed:?})",
+        );
         drop(svc2);
     });
 

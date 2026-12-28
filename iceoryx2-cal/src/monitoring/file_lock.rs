@@ -192,7 +192,11 @@ impl NamedConcept for Token {
     }
 }
 
-impl MonitoringToken for Token {}
+impl MonitoringToken for Token {
+    fn relinquish(self) {
+        self.guard.relinquish();
+    }
+}
 
 #[derive(Debug)]
 pub struct Monitor {

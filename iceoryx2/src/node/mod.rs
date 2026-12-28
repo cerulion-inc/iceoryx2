@@ -1159,7 +1159,7 @@ impl<Service: service::Service> Drop for SharedNodeState<Service> {
                     self.id);
                 self.details_storage.release_ownership();
                 if let Some(token) = self.monitoring_token.get_mut().take() {
-                    token.abandon();
+                    token.relinquish();
                 }
             } else {
                 warn!(from self, when remove_node::<Service>(self.id, config, false),
