@@ -329,9 +329,23 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 fn shim_so() -> &'static Path {
     SHIM_SO_PATH.get_or_init(|| {
-        let dir =
-            std::env::temp_dir().join(format!("iox2_cleanup_race_shim_{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create shim temp dir");
+        use std::os::unix::fs::DirBuilderExt;
+
+        let pid = std::process::id();
+        let mut dir = None;
+        for attempt in 0u64..1024 {
+            let candidate =
+                std::env::temp_dir().join(format!("iox2_cleanup_race_shim_{pid}_{attempt}"));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create shim temp dir {}: {e}", candidate.display()),
+            }
+        }
+        let dir = dir.expect("allocate exclusive shim temp dir");
         let c_path = dir.join("shim.c");
         let so_path = dir.join("libshim.so");
         fs::write(&c_path, SHIM_C_SOURCE).expect("write shim source");
