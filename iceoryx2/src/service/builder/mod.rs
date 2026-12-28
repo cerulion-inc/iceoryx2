@@ -671,7 +671,7 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
 
         match is_service_available()? {
             None => {
-                let _service_lock =
+                let mut service_lock =
                     match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<
                         ServiceType,
                     >(
@@ -695,6 +695,7 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                                 "{} since the static service information could not be created due to an internal failure.", msg);
                         }
                     };
+                service_lock.arm_unlink_if_no_service();
 
                 prepare_service_config(&mut service_config)?;
                 service_config.attributes = attributes.0.clone();
@@ -807,6 +808,7 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                 }
                 dynamic_config.release_ownership();
                 release_service_resource_ownership(&resource);
+                service_lock.disarm_unlink_if_no_service();
 
                 Ok(service::ServiceState::new(
                     service_config,

@@ -2458,9 +2458,8 @@ fn service_list_ignores_service_lock_files() {
     .expect("list while alive");
     assert_eq!(count_alive, 1, "expected 1 listed service while alive");
 
-    drop(svc);
-    // Lock file remains on disk, but service list must return 0.
-    let lock_count = fs::read_dir(env.root.join("services"))
+    // While alive, the service's .service_lock file exists, and Service::list returns 1.
+    let lock_count_alive = fs::read_dir(env.root.join("services"))
         .expect("read services")
         .flatten()
         .filter(|e| {
@@ -2470,7 +2469,31 @@ fn service_list_ignores_service_lock_files() {
                 .unwrap_or(false)
         })
         .count();
-    assert_eq!(lock_count, 1, "expected persistent .service_lock file");
+    assert_eq!(
+        lock_count_alive, 1,
+        "expected 1 .service_lock file while service is alive"
+    );
+
+    drop(svc);
+    // Last-owner close reclaims the .service_lock file.
+    let lock_count_after_drop = fs::read_dir(env.root.join("services"))
+        .expect("read services")
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .map(|s| s.ends_with(".service_lock"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        lock_count_after_drop, 0,
+        "expected .service_lock file to be reclaimed after last-owner close"
+    );
+
+    // Even if an orphan .service_lock file exists on disk, Service::list must ignore it.
+    let orphan_lock = env.service_lock_path();
+    fs::write(&orphan_lock, b"").expect("create orphan .service_lock");
 
     let mut count_after = 0usize;
     ipc::Service::list(&cfg, |_| {
@@ -2480,7 +2503,7 @@ fn service_list_ignores_service_lock_files() {
     .expect("list after drop");
     assert_eq!(
         count_after, 0,
-        "ipc::Service::list must ignore persistent .service_lock files"
+        "ipc::Service::list must ignore .service_lock files"
     );
 }
 
@@ -3297,6 +3320,7 @@ fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
         .expect("create node");
 
     const NUM_TOPICS: usize = 10;
+    let mut services = Vec::with_capacity(NUM_TOPICS);
     for i in 0..NUM_TOPICS {
         let name_str = format!("{}_topic_{i}", env.service_name);
         let svc_name: ServiceName = name_str.as_str().try_into().expect("svc name");
@@ -3305,7 +3329,7 @@ fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
             .publish_subscribe::<u64>()
             .create()
             .expect("create service");
-        drop(svc);
+        services.push(svc);
     }
 
     #[cfg(not(feature = "dev_permissions"))]
@@ -3328,7 +3352,7 @@ fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
     assert_eq!(
         lock_files.len(),
         NUM_TOPICS,
-        "expected one persistent .service_lock per topic, got {}",
+        "expected one .service_lock per live topic, got {}",
         lock_files.len()
     );
     for lock_path in &lock_files {
@@ -3344,6 +3368,22 @@ fn service_lock_files_are_per_topic_and_have_restricted_permissions() {
             lock_path.display()
         );
     }
+    drop(services);
+
+    let remaining_locks = fs::read_dir(env.root.join("services"))
+        .expect("read services dir after drop")
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .map(|s| s.ends_with(".service_lock"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        remaining_locks, 0,
+        "expected all .service_lock files to be reclaimed after last-owner close"
+    );
     drop(node);
 }
 

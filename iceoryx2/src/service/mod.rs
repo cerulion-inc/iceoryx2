@@ -615,14 +615,14 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
                 hash,
                 config.global.creation_timeout,
             ) {
-                Ok(guard) => {
-                    self.service_lock = Some(guard);
+                Ok(mut guard) => {
                     match read_static_service_config::<S>(config, hash) {
                         Ok(Some(ref current))
                             if current.unique_service_id()
                                 == self.static_config.unique_service_id() =>
                         {
                             self.static_storage.acquire_ownership();
+                            guard.arm_unlink_if_no_service();
                         }
                         Ok(_) => {}
                         Err(read_err) => {
@@ -635,6 +635,7 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
                                 self.static_config.name(), hash, read_err);
                         }
                     }
+                    self.service_lock = Some(guard);
                 }
                 Err(e) => {
                     let should_defer = match read_static_service_config::<S>(config, hash) {
@@ -887,7 +888,7 @@ pub mod internal {
                 format!("Service::remove_node_from_service({node_id:?}, {service_hash:?})");
             let msg = "Unable to remove node from service";
 
-            let service_lock = match crate::service::service_lock::ServiceLockGuard::try_lock::<S>(
+            let mut service_lock = match crate::service::service_lock::ServiceLockGuard::try_lock::<S>(
                 config,
                 service_hash,
             ) {
@@ -904,6 +905,7 @@ pub mod internal {
                             "{msg} since the service tag could not be removed due to an internal error.");
                 }
             };
+            service_lock.arm_unlink_if_no_service();
 
             let remove_service_tag = || match remove_service_tag::<S>(node_id, service_hash, config)
             {
