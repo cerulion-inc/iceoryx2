@@ -60,6 +60,7 @@ mod imp {
     use alloc::borrow::Cow;
     use alloc::collections::BinaryHeap;
     use core::time::Duration;
+    use iceoryx2_bb_concurrency::atomic::{AtomicU64, AtomicUsize, Ordering};
     use iceoryx2_bb_container::semantic_string::SemanticString;
     use iceoryx2_bb_posix::directory::{Directory, DirectoryCreateError};
     use iceoryx2_bb_posix::permission::Permission;
@@ -87,6 +88,7 @@ mod imp {
     const MAX_IDENTITY_RETRIES: usize = 64;
     const MAX_ORPHAN_RECLAIM_DIR_ENTRIES: usize = 512;
     const MAX_ORPHAN_RECLAIM_ATTEMPTS: usize = 64;
+    const MAX_SWEEP_SCAN_ENTRIES: usize = 2048;
     const MAX_TRACKED_SWEEP_NAMESPACES: usize = 64;
     const MAX_STATIC_FILENAME_BYTES: usize = 255;
     const LOCK_DIR_NAME: &str = ".service_locks";
@@ -165,15 +167,28 @@ mod imp {
     )))]
     const O_NOFOLLOW_FLAG: i32 = 0;
 
+    #[cfg(target_os = "nto")]
+    const ENOSYS_ERRNO: i32 = 89;
+    #[cfg(target_os = "macos")]
+    const ENOSYS_ERRNO: i32 = 78;
+    #[cfg(all(unix, not(target_os = "nto"), not(target_os = "macos")))]
+    const ENOSYS_ERRNO: i32 = 38;
+
+    static GLOBAL_BUCKET_SEED: AtomicUsize = AtomicUsize::new(0);
+    static SWEEP_LRU_CLOCK: AtomicU64 = AtomicU64::new(0);
+
     struct NamespaceSweepState {
         next_bucket: usize,
+        last_used: u64,
         resume_after: [Option<OsString>; 16],
     }
 
     impl NamespaceSweepState {
-        fn new() -> Self {
+        fn new(now: u64) -> Self {
+            let seed = GLOBAL_BUCKET_SEED.fetch_add(1, Ordering::Relaxed);
             Self {
-                next_bucket: (std::process::id() as usize) & 0x0f,
+                next_bucket: (std::process::id() as usize).wrapping_add(seed) & 0x0f,
+                last_used: now,
                 resume_after: core::array::from_fn(|_| None),
             }
         }
@@ -355,10 +370,53 @@ mod imp {
         pub(super) static_name: Vec<u8>,
     }
 
-    fn lock_key_bytes(static_name: &[u8]) -> Cow<'_, [u8]> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    fn is_case_insensitive_volume(service_dir: &Path) -> bool {
+        let lower = service_dir.join(LOCK_DIR_NAME);
+        let upper = service_dir.join(".SERVICE_LOCKS");
+        if let (Ok(lm), Ok(um)) = (
+            std::fs::symlink_metadata(&lower),
+            std::fs::symlink_metadata(&upper),
+        ) {
+            return lm.dev() == um.dev() && lm.ino() == um.ino();
+        }
+        if let (Some(parent), Some(name)) = (service_dir.parent(), service_dir.file_name()) {
+            let bytes = name.as_bytes();
+            let toggled: Vec<u8> = bytes
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii_lowercase() {
+                        b.to_ascii_uppercase()
+                    } else if b.is_ascii_uppercase() {
+                        b.to_ascii_lowercase()
+                    } else {
+                        b
+                    }
+                })
+                .collect();
+            if toggled != bytes {
+                let alt = parent.join(OsStr::from_bytes(&toggled));
+                if let (Ok(sm), Ok(am)) = (std::fs::metadata(service_dir), std::fs::metadata(&alt))
+                {
+                    return sm.dev() == am.dev() && sm.ino() == am.ino();
+                }
+            }
+        }
+        false
+    }
+
+    fn lock_key_bytes<'a>(_service_dir: &Path, static_name: &'a [u8]) -> Cow<'a, [u8]> {
+        #[cfg(target_os = "windows")]
         {
             Cow::Owned(static_name.to_ascii_lowercase())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if is_case_insensitive_volume(_service_dir) {
+                Cow::Owned(static_name.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(static_name)
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -374,7 +432,7 @@ mod imp {
     ) -> LockPaths {
         let service_dir_path = path_buf_from_bytes(service_dir);
         let static_name = service_file_name_from_parts(prefix, hash_bytes, suffix);
-        let key_bytes = lock_key_bytes(&static_name);
+        let key_bytes = lock_key_bytes(&service_dir_path, &static_name);
         let digest_hex = sha256_hex(&key_bytes);
         let bucket_byte = [digest_hex[0]];
         let lock_dir = service_dir_path.join(LOCK_DIR_NAME);
@@ -449,22 +507,52 @@ mod imp {
         }
     }
 
-    fn set_real_directory_permissions(path: &Path, mode: u32) -> Result<(), ServiceLockError> {
+    fn is_enosys(err: &std::io::Error) -> bool {
+        err.kind() == ErrorKind::Unsupported || err.raw_os_error() == Some(ENOSYS_ERRNO)
+    }
+
+    pub(super) fn set_real_directory_permissions(
+        path: &Path,
+        mode: u32,
+    ) -> Result<(), ServiceLockError> {
+        let perms = Permissions::from_mode(mode);
         let lstat = std::fs::symlink_metadata(path).map_err(map_io_err)?;
         if lstat.file_type().is_symlink() || !lstat.file_type().is_dir() {
             return Err(ServiceLockError::InternalError);
         }
-        let dir_file = OpenOptions::new()
+        let fallback_chmod = || -> Result<(), ServiceLockError> {
+            let recheck = std::fs::symlink_metadata(path).map_err(map_io_err)?;
+            if recheck.file_type().is_symlink()
+                || !recheck.file_type().is_dir()
+                || recheck.dev() != lstat.dev()
+                || recheck.ino() != lstat.ino()
+            {
+                return Err(ServiceLockError::InternalError);
+            }
+            std::fs::set_permissions(path, perms.clone()).map_err(map_io_err)
+        };
+        match OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW_FLAG)
             .open(path)
-            .map_err(map_io_err)?;
-        let fstat = dir_file.metadata().map_err(map_io_err)?;
-        if !fstat.file_type().is_dir() || fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
-            return Err(ServiceLockError::InternalError);
+        {
+            Ok(dir_file) => {
+                let fstat = dir_file.metadata().map_err(map_io_err)?;
+                if !fstat.file_type().is_dir()
+                    || fstat.dev() != lstat.dev()
+                    || fstat.ino() != lstat.ino()
+                {
+                    return Err(ServiceLockError::InternalError);
+                }
+                match dir_file.set_permissions(perms.clone()) {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_enosys(&e) => fallback_chmod(),
+                    Err(e) => Err(map_io_err(e)),
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => fallback_chmod(),
+            Err(e) => Err(map_io_err(e)),
         }
-        let _ = dir_file.set_permissions(Permissions::from_mode(mode));
-        Ok(())
     }
 
     fn ensure_real_directory(path: &Path, mode: u32) -> Result<(), ServiceLockError> {
@@ -639,7 +727,11 @@ mod imp {
         Ok(())
     }
 
-    fn read_valid_static_name_payload(file: &mut File, expected_hex: &[u8]) -> Option<Vec<u8>> {
+    fn read_valid_static_name_payload(
+        service_dir: &Path,
+        file: &mut File,
+        expected_hex: &[u8],
+    ) -> Option<Vec<u8>> {
         if file.seek(SeekFrom::Start(0)).is_err() {
             return None;
         }
@@ -654,7 +746,7 @@ mod imp {
         if !is_valid_static_filename(&buf) {
             return None;
         }
-        let key_bytes = lock_key_bytes(&buf);
+        let key_bytes = lock_key_bytes(service_dir, &buf);
         let digest_hex = sha256_hex(&key_bytes);
         if digest_hex.as_slice() != expected_hex {
             return None;
@@ -842,12 +934,20 @@ mod imp {
             let mut guard = states
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.len() >= MAX_TRACKED_SWEEP_NAMESPACES && !guard.contains_key(&key) {
-                guard.clear();
+            let now = SWEEP_LRU_CLOCK.fetch_add(1, Ordering::Relaxed);
+            if guard.len() >= MAX_TRACKED_SWEEP_NAMESPACES
+                && !guard.contains_key(&key)
+                && let Some(lru_key) = guard
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&lru_key);
             }
             let state = guard
                 .entry(key.clone())
-                .or_insert_with(NamespaceSweepState::new);
+                .or_insert_with(|| NamespaceSweepState::new(now));
+            state.last_used = now;
             let bucket_idx = state.next_bucket & 0x0f;
             state.next_bucket = (bucket_idx + 1) & 0x0f;
             (bucket_idx, state.resume_after[bucket_idx].clone())
@@ -895,14 +995,19 @@ mod imp {
         };
         let lock_suffix_bytes = LOCK_FILE_SUFFIX.as_bytes();
 
-        // Collect the lexicographically smallest up to MAX_ORPHAN_RECLAIM_DIR_ENTRIES valid
-        // lock filenames strictly greater than `resume_after` (filename comparison only,
-        // zero stat/open), ensuring deterministic forward progress across unsorted read_dir().
+        // Stream at most MAX_SWEEP_SCAN_ENTRIES directory entries per call (strict O(1)
+        // bound), keeping up to MAX_ORPHAN_RECLAIM_DIR_ENTRIES smallest valid lock
+        // filenames strictly greater than `resume_after` (filename comparison only).
         let mut batch_heap: BinaryHeap<OsString> =
             BinaryHeap::with_capacity(MAX_ORPHAN_RECLAIM_DIR_ENTRIES);
         let mut has_more_after_batch = false;
 
-        for entry in entries {
+        for (scanned, entry) in entries.enumerate() {
+            if scanned >= MAX_SWEEP_SCAN_ENTRIES {
+                has_more_after_batch = true;
+                break;
+            }
+
             let Ok(entry) = entry else {
                 continue;
             };
@@ -959,7 +1064,8 @@ mod imp {
                 .unwrap_or(false);
 
             if !is_empty_regular {
-                let Some(static_name) = read_valid_static_name_payload(&mut file, stem_bytes)
+                let Some(static_name) =
+                    read_valid_static_name_payload(&service_dir_path, &mut file, stem_bytes)
                 else {
                     continue;
                 };
@@ -982,7 +1088,7 @@ mod imp {
                     let confirmed_orphan_payload = if confirmed_empty {
                         false
                     } else {
-                        read_valid_static_name_payload(&mut file, stem_bytes)
+                        read_valid_static_name_payload(&service_dir_path, &mut file, stem_bytes)
                             .map(|confirmed_name| {
                                 service_file_absent(
                                     &service_dir_path.join(OsStr::from_bytes(&confirmed_name)),
@@ -1745,6 +1851,35 @@ mod tests {
 
         let _ = busy_file.unlock();
         drop(busy_file);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_real_directory_permissions_recovers_non_readable_dir_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, _config) = test_config("chmod_fallback");
+        let dir = root.join("restricted_dir");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod dir to 0300");
+
+        super::imp::set_real_directory_permissions(&dir, 0o770)
+            .expect("fallback chmod must restore permissions on non-readable real dir");
+        let restored_mode = std::fs::symlink_metadata(&dir)
+            .expect("stat restored dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(restored_mode, 0o770);
+
+        let link = root.join("dir_symlink");
+        std::os::unix::fs::symlink(&dir, &link).expect("create symlink");
+        assert!(
+            super::imp::set_real_directory_permissions(&link, 0o700).is_err(),
+            "set_real_directory_permissions must reject symlink"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
