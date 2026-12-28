@@ -57,17 +57,20 @@ pub(crate) enum ServiceLockError {
 mod imp {
     use super::ServiceLockError;
     use crate::{config::Config, service::Service, service::service_hash::ServiceHash};
+    use alloc::borrow::Cow;
+    use alloc::collections::BinaryHeap;
     use core::time::Duration;
-    use iceoryx2_bb_concurrency::atomic::{AtomicUsize, Ordering};
     use iceoryx2_bb_container::semantic_string::SemanticString;
     use iceoryx2_bb_posix::directory::{Directory, DirectoryCreateError};
     use iceoryx2_bb_posix::permission::Permission;
-    use std::ffi::OsStr;
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{DirBuilder, File, OpenOptions, Permissions};
     use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     #[cfg(not(feature = "dev_permissions"))]
@@ -84,12 +87,99 @@ mod imp {
     const MAX_IDENTITY_RETRIES: usize = 64;
     const MAX_ORPHAN_RECLAIM_DIR_ENTRIES: usize = 512;
     const MAX_ORPHAN_RECLAIM_ATTEMPTS: usize = 64;
+    const MAX_TRACKED_SWEEP_NAMESPACES: usize = 64;
     const MAX_STATIC_FILENAME_BYTES: usize = 255;
     const LOCK_DIR_NAME: &str = ".service_locks";
     const LOCK_FILE_SUFFIX: &str = ".service_lock";
     const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
-    static ORPHAN_SWEEP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )
+    ))]
+    const O_NOFOLLOW_FLAG: i32 = 0o400000;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_NOFOLLOW_FLAG: i32 = 0o100000;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    const O_NOFOLLOW_FLAG: i32 = 0x20000;
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    const O_NOFOLLOW_FLAG: i32 = 0;
+
+    struct NamespaceSweepState {
+        next_bucket: usize,
+        resume_after: [Option<OsString>; 16],
+    }
+
+    impl NamespaceSweepState {
+        fn new() -> Self {
+            Self {
+                next_bucket: (std::process::id() as usize) & 0x0f,
+                resume_after: core::array::from_fn(|_| None),
+            }
+        }
+    }
+
+    static SWEEP_STATES: OnceLock<Mutex<HashMap<OsString, NamespaceSweepState>>> = OnceLock::new();
 
     #[derive(Debug)]
     pub(crate) struct ServiceLockGuard {
@@ -265,6 +355,17 @@ mod imp {
         pub(super) static_name: Vec<u8>,
     }
 
+    fn lock_key_bytes(static_name: &[u8]) -> Cow<'_, [u8]> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            Cow::Owned(static_name.to_ascii_lowercase())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Cow::Borrowed(static_name)
+        }
+    }
+
     pub(super) fn build_lock_and_service_paths_from_bytes(
         service_dir: &[u8],
         prefix: &[u8],
@@ -273,7 +374,8 @@ mod imp {
     ) -> LockPaths {
         let service_dir_path = path_buf_from_bytes(service_dir);
         let static_name = service_file_name_from_parts(prefix, hash_bytes, suffix);
-        let digest_hex = sha256_hex(&static_name);
+        let key_bytes = lock_key_bytes(&static_name);
+        let digest_hex = sha256_hex(&key_bytes);
         let bucket_byte = [digest_hex[0]];
         let lock_dir = service_dir_path.join(LOCK_DIR_NAME);
         let bucket_dir = lock_dir.join(OsStr::from_bytes(&bucket_byte));
@@ -347,18 +449,30 @@ mod imp {
         }
     }
 
+    fn set_real_directory_permissions(path: &Path, mode: u32) -> Result<(), ServiceLockError> {
+        let lstat = std::fs::symlink_metadata(path).map_err(map_io_err)?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_dir() {
+            return Err(ServiceLockError::InternalError);
+        }
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW_FLAG)
+            .open(path)
+            .map_err(map_io_err)?;
+        let fstat = dir_file.metadata().map_err(map_io_err)?;
+        if !fstat.file_type().is_dir() || fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+            return Err(ServiceLockError::InternalError);
+        }
+        let _ = dir_file.set_permissions(Permissions::from_mode(mode));
+        Ok(())
+    }
+
     fn ensure_real_directory(path: &Path, mode: u32) -> Result<(), ServiceLockError> {
         if validate_real_directory(path)? {
             return Ok(());
         }
         match DirBuilder::new().mode(mode).create(path) {
-            Ok(()) => {
-                if !validate_real_directory(path)? {
-                    return Err(ServiceLockError::InternalError);
-                }
-                let _ = std::fs::set_permissions(path, Permissions::from_mode(mode));
-                Ok(())
-            }
+            Ok(()) => set_real_directory_permissions(path, mode),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 if validate_real_directory(path)? {
                     Ok(())
@@ -378,24 +492,31 @@ mod imp {
         let service_dir_bb = service_directory(config)?;
         let service_dir_path = path_buf_from_bytes(service_dir_bb.as_bytes());
 
-        if !validate_real_directory(&service_dir_path)? {
-            match Directory::create(&service_dir_bb, SERVICE_DIR_PERMISSIONS) {
-                Ok(_) | Err(DirectoryCreateError::DirectoryAlreadyExists) => {}
-                Err(DirectoryCreateError::InsufficientPermissions) => {
-                    return Err(ServiceLockError::InsufficientPermissions);
+        // Allow the configured service_dir itself to be a symlink to a real directory;
+        // symlink rejection applies strictly to .service_locks, its buckets, and lock files.
+        let service_dir_meta = match std::fs::metadata(&service_dir_path) {
+            Ok(meta) if meta.is_dir() => meta,
+            Ok(_) => return Err(ServiceLockError::InternalError),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match Directory::create(&service_dir_bb, SERVICE_DIR_PERMISSIONS) {
+                    Ok(_) | Err(DirectoryCreateError::DirectoryAlreadyExists) => {}
+                    Err(DirectoryCreateError::InsufficientPermissions) => {
+                        return Err(ServiceLockError::InsufficientPermissions);
+                    }
+                    Err(_) => return Err(ServiceLockError::InternalError),
                 }
-                Err(_) => return Err(ServiceLockError::InternalError),
+                let meta = std::fs::metadata(&service_dir_path).map_err(map_io_err)?;
+                if !meta.is_dir() {
+                    return Err(ServiceLockError::InternalError);
+                }
+                meta
             }
-        }
+            Err(e) => return Err(map_io_err(e)),
+        };
 
-        let service_dir_meta = std::fs::symlink_metadata(&service_dir_path).map_err(map_io_err)?;
-        if service_dir_meta.file_type().is_symlink() || !service_dir_meta.file_type().is_dir() {
-            return Err(ServiceLockError::InternalError);
-        }
-
-        // Preserve shared group/other permissions and sticky bit from service_dir while
-        // guaranteeing owner rwx.
-        let dir_mode = (service_dir_meta.permissions().mode() & 0o1777) | 0o700;
+        // Preserve shared group/other permissions, sticky bit, and setgid bit from
+        // service_dir while guaranteeing owner rwx.
+        let dir_mode = (service_dir_meta.permissions().mode() & 0o3777) | 0o700;
         ensure_real_directory(lock_dir, dir_mode)?;
         ensure_real_directory(bucket_dir, dir_mode)?;
         Ok(())
@@ -421,7 +542,12 @@ mod imp {
                 return Err(ServiceLockError::InternalError);
             }
 
-            let file = match OpenOptions::new().read(true).write(true).open(path) {
+            let file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(O_NOFOLLOW_FLAG)
+                .open(path)
+            {
                 Ok(file) => file,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     std::thread::yield_now();
@@ -459,6 +585,7 @@ mod imp {
                 .read(true)
                 .write(true)
                 .create_new(true)
+                .custom_flags(O_NOFOLLOW_FLAG)
                 .mode(LOCK_FILE_MODE)
                 .open(path)
             {
@@ -527,7 +654,8 @@ mod imp {
         if !is_valid_static_filename(&buf) {
             return None;
         }
-        let digest_hex = sha256_hex(&buf);
+        let key_bytes = lock_key_bytes(&buf);
+        let digest_hex = sha256_hex(&key_bytes);
         if digest_hex.as_slice() != expected_hex {
             return None;
         }
@@ -708,43 +836,82 @@ mod imp {
     }
 
     pub(super) fn reclaim_orphan_service_locks_from_bytes(service_dir: &[u8]) {
-        let bucket_idx = (std::process::id() as usize)
-            .wrapping_add(ORPHAN_SWEEP_COUNTER.fetch_add(1, Ordering::Relaxed))
-            & 0x0f;
-        reclaim_orphan_service_locks_in_bucket(service_dir, bucket_idx);
+        let key = OsStr::from_bytes(service_dir).to_os_string();
+        let states = SWEEP_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+        let (bucket_idx, resume_after) = {
+            let mut guard = states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= MAX_TRACKED_SWEEP_NAMESPACES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            let state = guard
+                .entry(key.clone())
+                .or_insert_with(NamespaceSweepState::new);
+            let bucket_idx = state.next_bucket & 0x0f;
+            state.next_bucket = (bucket_idx + 1) & 0x0f;
+            (bucket_idx, state.resume_after[bucket_idx].clone())
+        };
+
+        let next_resume = reclaim_orphan_service_locks_in_bucket_with_resume(
+            service_dir,
+            bucket_idx,
+            resume_after.as_deref(),
+        );
+
+        let mut guard = states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = guard.get_mut(&key) {
+            state.resume_after[bucket_idx] = next_resume;
+        }
     }
 
-    pub(super) fn reclaim_orphan_service_locks_in_bucket(service_dir: &[u8], bucket_idx: usize) {
+    fn reclaim_orphan_service_locks_in_bucket_with_resume(
+        service_dir: &[u8],
+        bucket_idx: usize,
+        resume_after: Option<&OsStr>,
+    ) -> Option<OsString> {
         let service_dir_path = path_buf_from_bytes(service_dir);
+        if !std::fs::metadata(&service_dir_path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let lock_dir_path = service_dir_path.join(LOCK_DIR_NAME);
         if !matches!(validate_real_directory(&lock_dir_path), Ok(true)) {
-            return;
+            return None;
         }
 
         let bucket_byte = HEX_DIGITS[bucket_idx & 0x0f];
         let bucket_dir_path = lock_dir_path.join(OsStr::from_bytes(&[bucket_byte]));
         if !matches!(validate_real_directory(&bucket_dir_path), Ok(true)) {
-            return;
+            return None;
         }
 
         let Ok(entries) = std::fs::read_dir(&bucket_dir_path) else {
-            return;
+            return None;
         };
         let lock_suffix_bytes = LOCK_FILE_SUFFIX.as_bytes();
 
-        let mut attempts = 0usize;
+        // Collect the lexicographically smallest up to MAX_ORPHAN_RECLAIM_DIR_ENTRIES valid
+        // lock filenames strictly greater than `resume_after` (filename comparison only,
+        // zero stat/open), ensuring deterministic forward progress across unsorted read_dir().
+        let mut batch_heap: BinaryHeap<OsString> =
+            BinaryHeap::with_capacity(MAX_ORPHAN_RECLAIM_DIR_ENTRIES);
+        let mut has_more_after_batch = false;
 
-        for (inspected, entry) in entries.enumerate() {
-            if inspected >= MAX_ORPHAN_RECLAIM_DIR_ENTRIES
-                || attempts >= MAX_ORPHAN_RECLAIM_ATTEMPTS
-            {
-                break;
-            }
-
+        for entry in entries {
             let Ok(entry) = entry else {
                 continue;
             };
             let file_name = entry.file_name();
+            if let Some(after) = resume_after
+                && file_name.as_os_str() <= after
+            {
+                continue;
+            }
             let name_bytes = file_name.as_bytes();
             let Some(stem_bytes) = name_bytes.strip_suffix(lock_suffix_bytes) else {
                 continue;
@@ -753,19 +920,53 @@ mod imp {
                 continue;
             }
 
-            let lock_path = bucket_dir_path.join(&file_name);
+            if batch_heap.len() < MAX_ORPHAN_RECLAIM_DIR_ENTRIES {
+                batch_heap.push(file_name);
+            } else {
+                has_more_after_batch = true;
+                if let Some(max_name) = batch_heap.peek()
+                    && file_name < *max_name
+                {
+                    batch_heap.pop();
+                    batch_heap.push(file_name);
+                }
+            }
+        }
+
+        let batch = batch_heap.into_sorted_vec();
+        let mut attempts = 0usize;
+
+        for (idx, file_name) in batch.iter().enumerate() {
+            if attempts >= MAX_ORPHAN_RECLAIM_ATTEMPTS {
+                return idx.checked_sub(1).map(|i| batch[i].clone());
+            }
+
+            let name_bytes = file_name.as_bytes();
+            let Some(stem_bytes) = name_bytes.strip_suffix(lock_suffix_bytes) else {
+                continue;
+            };
+
+            let lock_path = bucket_dir_path.join(file_name);
             let Ok(Some(mut file)) =
                 open_existing_lock_file(&lock_dir_path, &bucket_dir_path, &lock_path)
             else {
                 continue;
             };
 
-            let Some(static_name) = read_valid_static_name_payload(&mut file, stem_bytes) else {
-                continue;
-            };
-            let service_path = service_dir_path.join(OsStr::from_bytes(&static_name));
-            if !service_file_absent(&service_path) {
-                continue;
+            let is_empty_regular = file
+                .metadata()
+                .map(|m| m.is_file() && m.len() == 0)
+                .unwrap_or(false);
+
+            if !is_empty_regular {
+                let Some(static_name) = read_valid_static_name_payload(&mut file, stem_bytes)
+                else {
+                    continue;
+                };
+                let service_path = service_dir_path.join(OsStr::from_bytes(&static_name));
+                if !service_file_absent(&service_path) {
+                    continue;
+                }
             }
 
             attempts += 1;
@@ -773,16 +974,34 @@ mod imp {
                 if matches!(validate_real_directory(&lock_dir_path), Ok(true))
                     && matches!(validate_real_directory(&bucket_dir_path), Ok(true))
                     && matches!(verify_locked_file_identity(&lock_path, &file), Ok(true))
-                    && let Some(confirmed_name) =
-                        read_valid_static_name_payload(&mut file, stem_bytes)
-                    && service_file_absent(
-                        &service_dir_path.join(OsStr::from_bytes(&confirmed_name)),
-                    )
                 {
-                    let _ = std::fs::remove_file(&lock_path);
+                    let confirmed_empty = file
+                        .metadata()
+                        .map(|m| m.is_file() && m.len() == 0)
+                        .unwrap_or(false);
+                    let confirmed_orphan_payload = if confirmed_empty {
+                        false
+                    } else {
+                        read_valid_static_name_payload(&mut file, stem_bytes)
+                            .map(|confirmed_name| {
+                                service_file_absent(
+                                    &service_dir_path.join(OsStr::from_bytes(&confirmed_name)),
+                                )
+                            })
+                            .unwrap_or(false)
+                    };
+                    if confirmed_empty || confirmed_orphan_payload {
+                        let _ = std::fs::remove_file(&lock_path);
+                    }
                 }
                 let _ = file.unlock();
             }
+        }
+
+        if has_more_after_batch {
+            batch.last().cloned()
+        } else {
+            None
         }
     }
 }
@@ -1303,6 +1522,229 @@ mod tests {
             LIVE_COUNT
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlinked_service_dir_is_allowed_while_symlinked_lock_dir_is_refused() {
+        let (root, config) = test_config("symlink_service_dir");
+        let real_services_dir = root.join("real_services");
+        std::fs::create_dir_all(&real_services_dir).expect("create real services dir");
+        let symlink_services_dir = root.join("services");
+        std::os::unix::fs::symlink(&real_services_dir, &symlink_services_dir)
+            .expect("create services dir symlink");
+
+        let hash = ServiceHash::new::<<ipc::Service as crate::service::Service>::ServiceNameHasher>(
+            &ServiceName::new("symlink-service-dir-test").unwrap(),
+            MessagingPattern::Event,
+        );
+        let mut guard = ServiceLockGuard::try_lock::<ipc::Service>(&config, &hash)
+            .expect("symlinked service_dir pointing to real dir must be allowed");
+        guard.arm_unlink_if_no_service();
+        drop(guard);
+
+        // Orphan sweep must also succeed through a symlinked service_dir.
+        let paths = super::imp::build_lock_and_service_paths_from_bytes(
+            symlink_services_dir.to_str().unwrap().as_bytes(),
+            config.global.prefix.as_bytes(),
+            hash.as_str().as_bytes(),
+            config
+                .global
+                .service
+                .static_config_storage_suffix
+                .as_bytes(),
+        );
+        std::fs::create_dir_all(&paths.bucket_dir).expect("create bucket");
+        std::fs::write(&paths.lock_path, &paths.static_name).expect("write orphan lock");
+        for _ in 0..16 {
+            reclaim_orphan_service_locks::<ipc::Service>(&config);
+        }
+        assert!(
+            !paths.lock_path.exists(),
+            "orphan sweep should reclaim lock inside symlinked service_dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setgid_service_dir_preserves_setgid_and_group_permissions_on_lock_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, config) = test_config("setgid_dir");
+        let services_dir = root.join("services");
+        std::fs::create_dir_all(&services_dir).expect("create services dir");
+        std::fs::set_permissions(&services_dir, std::fs::Permissions::from_mode(0o2770))
+            .expect("chmod services_dir to 2770");
+
+        let actual_parent_mode = std::fs::metadata(&services_dir)
+            .expect("stat services dir")
+            .permissions()
+            .mode();
+
+        let hash = ServiceHash::new::<<ipc::Service as crate::service::Service>::ServiceNameHasher>(
+            &ServiceName::new("setgid-perm-test").unwrap(),
+            MessagingPattern::Event,
+        );
+        let guard = ServiceLockGuard::try_lock::<ipc::Service>(&config, &hash)
+            .expect("acquire service lock");
+
+        let locks_dir = services_dir.join(".service_locks");
+        let locks_mode = std::fs::symlink_metadata(&locks_dir)
+            .expect("stat .service_locks")
+            .permissions()
+            .mode();
+        assert_eq!(locks_mode & 0o070, 0o070);
+        if actual_parent_mode & 0o2000 != 0 {
+            assert_eq!(
+                locks_mode & 0o2000,
+                0o2000,
+                ".service_locks must preserve setgid bit (got {:o})",
+                locks_mode
+            );
+        }
+
+        let paths = super::imp::build_lock_and_service_paths_from_bytes(
+            services_dir.to_str().unwrap().as_bytes(),
+            config.global.prefix.as_bytes(),
+            hash.as_str().as_bytes(),
+            config
+                .global
+                .service
+                .static_config_storage_suffix
+                .as_bytes(),
+        );
+        let bucket_mode = std::fs::symlink_metadata(&paths.bucket_dir)
+            .expect("stat bucket dir")
+            .permissions()
+            .mode();
+        assert_eq!(bucket_mode & 0o070, 0o070);
+        if actual_parent_mode & 0o2000 != 0 {
+            assert_eq!(
+                bucket_mode & 0o2000,
+                0o2000,
+                "bucket dir must preserve setgid bit (got {:o})",
+                bucket_mode
+            );
+        }
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_bucket_with_over_512_entries_resumes_and_reclaims_later_orphan() {
+        let (root, config) = test_config("single_bucket_resume");
+        let services_dir = root.join("services");
+        std::fs::create_dir_all(&services_dir).expect("create services dir");
+        let service_dir_bytes = services_dir.to_str().unwrap().as_bytes();
+        let prefix_bytes = config.global.prefix.as_bytes();
+        let suffix_bytes = config
+            .global
+            .service
+            .static_config_storage_suffix
+            .as_bytes();
+
+        // Find 521 distinct names that all hash into bucket '0', keeping the
+        // lexicographically largest lock filename as the orphan so it is guaranteed
+        // to sit past the first 512-entry batch.
+        const TARGET_COUNT: usize = 521;
+        let mut bucket0_paths = Vec::with_capacity(TARGET_COUNT);
+        let mut candidate = 0usize;
+        while bucket0_paths.len() < TARGET_COUNT {
+            let hash_like = format!("single_b0_{candidate}");
+            candidate += 1;
+            let paths = super::imp::build_lock_and_service_paths_from_bytes(
+                service_dir_bytes,
+                prefix_bytes,
+                hash_like.as_bytes(),
+                suffix_bytes,
+            );
+            if paths.bucket_dir.file_name().and_then(|n| n.to_str()) == Some("0") {
+                bucket0_paths.push(paths);
+            }
+        }
+        bucket0_paths.sort_by(|a, b| a.lock_path.cmp(&b.lock_path));
+        let orphan = bucket0_paths.pop().expect("orphan entry");
+
+        std::fs::create_dir_all(&orphan.bucket_dir).expect("create bucket 0");
+        for live in &bucket0_paths {
+            std::fs::write(&live.service_path, b"live").expect("write live service");
+            std::fs::write(&live.lock_path, &live.static_name).expect("write live lock");
+        }
+        std::fs::write(&orphan.lock_path, &orphan.static_name).expect("write orphan lock");
+
+        // 16 calls visit bucket 0 once (first 512 entries); 16 more calls resume past 512
+        // and reach the orphan at position 521.
+        for _ in 0..32 {
+            reclaim_orphan_service_locks::<ipc::Service>(&config);
+        }
+
+        assert!(
+            !orphan.lock_path.exists(),
+            "within-bucket resume_after must advance past 512 entries and reclaim orphan"
+        );
+        assert_eq!(
+            count_sharded_locks(&services_dir.join(".service_locks")),
+            TARGET_COUNT - 1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_byte_orphan_lock_file_is_reclaimed_by_sweep() {
+        let (root, config) = test_config("zero_byte_orphan");
+        let services_dir = root.join("services");
+        std::fs::create_dir_all(&services_dir).expect("create services dir");
+        let service_dir_bytes = services_dir.to_str().unwrap().as_bytes();
+        let prefix_bytes = config.global.prefix.as_bytes();
+        let suffix_bytes = config
+            .global
+            .service
+            .static_config_storage_suffix
+            .as_bytes();
+
+        let orphan_paths = super::imp::build_lock_and_service_paths_from_bytes(
+            service_dir_bytes,
+            prefix_bytes,
+            b"crashed_before_payload",
+            suffix_bytes,
+        );
+        std::fs::create_dir_all(&orphan_paths.bucket_dir).expect("create bucket");
+        std::fs::write(&orphan_paths.lock_path, b"").expect("write 0-byte orphan lock");
+
+        let busy_paths = super::imp::build_lock_and_service_paths_from_bytes(
+            service_dir_bytes,
+            prefix_bytes,
+            b"active_creator_before_payload",
+            suffix_bytes,
+        );
+        std::fs::create_dir_all(&busy_paths.bucket_dir).expect("create busy bucket");
+        let busy_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&busy_paths.lock_path)
+            .expect("create busy 0-byte lock");
+        busy_file.try_lock().expect("lock busy 0-byte file");
+
+        for _ in 0..16 {
+            reclaim_orphan_service_locks::<ipc::Service>(&config);
+        }
+
+        assert!(
+            !orphan_paths.lock_path.exists(),
+            "unlocked 0-byte orphan lock file must be reclaimed"
+        );
+        assert!(
+            busy_paths.lock_path.exists(),
+            "exclusively flocked 0-byte lock file must not be removed"
+        );
+
+        let _ = busy_file.unlock();
+        drop(busy_file);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

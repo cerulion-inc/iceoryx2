@@ -831,7 +831,9 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                                     }
                                 },
                             );
-                            if !no_more_owners {
+                            if no_more_owners {
+                                dynamic_config.acquire_ownership();
+                            } else {
                                 unlocked_static_details.release_ownership();
                                 dynamic_config.release_ownership();
                                 release_service_resource_ownership(&resource);
