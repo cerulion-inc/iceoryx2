@@ -617,24 +617,34 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
             ) {
                 Ok(guard) => {
                     self.service_lock = Some(guard);
-                    let still_ours = matches!(
-                        read_static_service_config::<S>(config, hash),
+                    match read_static_service_config::<S>(config, hash) {
                         Ok(Some(ref current))
                             if current.unique_service_id()
-                                == self.static_config.unique_service_id()
-                    );
-                    if still_ours {
-                        self.static_storage.acquire_ownership();
+                                == self.static_config.unique_service_id() =>
+                        {
+                            self.static_storage.acquire_ownership();
+                        }
+                        Ok(_) => {}
+                        Err(read_err) => {
+                            self.shared_node
+                                .registered_services()
+                                .mark_deferred_cleanup(hash);
+                            arm_tag_removal = false;
+                            warn!(from origin,
+                                "Unable to verify static service config ownership while closing service {} ({:?}) [{:?}]. Preserving service tag for deferred or dead-node cleanup.",
+                                self.static_config.name(), hash, read_err);
+                        }
                     }
                 }
                 Err(e) => {
-                    let still_ours = matches!(
-                        read_static_service_config::<S>(config, hash),
-                        Ok(Some(ref current))
-                            if current.unique_service_id()
-                                == self.static_config.unique_service_id()
-                    );
-                    if still_ours {
+                    let should_defer = match read_static_service_config::<S>(config, hash) {
+                        Ok(Some(ref current)) => {
+                            current.unique_service_id() == self.static_config.unique_service_id()
+                        }
+                        Ok(None) => false,
+                        Err(_) => true,
+                    };
+                    if should_defer {
                         self.shared_node
                             .registered_services()
                             .mark_deferred_cleanup(hash);
