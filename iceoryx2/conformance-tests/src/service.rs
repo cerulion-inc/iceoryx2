@@ -1345,6 +1345,17 @@ pub mod service {
             is_ok
         );
 
+        #[cfg(all(unix, feature = "std"))]
+        if Sut::__internal_uses_filesystem_service_lock() {
+            let cfg = test.context().config();
+            let service_hash = iceoryx2::service::service_hash::ServiceHash::new::<
+                Sut::ServiceNameHasher,
+            >(&service_name, Factory::messaging_pattern());
+            let lock_path = iceoryx2::service::__internal_service_lock_path(cfg, &service_hash)
+                .expect("service lock path");
+            assert_that!(lock_path.exists(), eq false);
+        }
+
         let create_sut = test.create(&node, &service_name, &AttributeSpecifier::new());
         assert_that!(create_sut, is_ok);
 

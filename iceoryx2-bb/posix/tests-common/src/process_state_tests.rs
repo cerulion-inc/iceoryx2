@@ -561,3 +561,163 @@ pub fn abandoning_a_process_cleaner_allows_to_reacquire_the_cleaner() {
 
     assert_that!(ProcessCleaner::new(&path), is_ok);
 }
+
+#[test]
+pub fn empty_context_file_with_final_permission_and_no_lock_is_dead_and_cleanable() {
+    create_test_directory();
+    let path = generate_file_path();
+    let mut owner_lock_path = path;
+    owner_lock_path.push_bytes(b"_owner_lock").unwrap();
+    let mut context_path = path;
+    context_path.push_bytes(b"_context").unwrap();
+
+    let _context_file = FileBuilder::new(&context_path)
+        .has_ownership(false)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_READ)
+        .create()
+        .unwrap();
+    let _state_file = FileBuilder::new(&path)
+        .has_ownership(false)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_READ_WRITE)
+        .create()
+        .unwrap();
+    let _owner_lock_file = FileBuilder::new(&owner_lock_path)
+        .has_ownership(false)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_READ_WRITE)
+        .create()
+        .unwrap();
+
+    let monitor = ProcessMonitor::new(&path).unwrap();
+    assert_that!(monitor.state(), eq Ok(ProcessState::Dead));
+
+    let cleaner = ProcessCleaner::new(&path).unwrap();
+    drop(cleaner);
+
+    assert_that!(File::does_exist(&path).unwrap(), eq false);
+    assert_that!(File::does_exist(&owner_lock_path).unwrap(), eq false);
+    assert_that!(File::does_exist(&context_path).unwrap(), eq false);
+}
+
+#[test]
+pub fn empty_context_file_with_init_permission_is_starting() {
+    create_test_directory();
+    let path = generate_file_path();
+    let mut context_path = path;
+    context_path.push_bytes(b"_context").unwrap();
+
+    let _context_file = FileBuilder::new(&context_path)
+        .has_ownership(true)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_WRITE)
+        .create()
+        .unwrap();
+
+    let monitor = ProcessMonitor::new(&path).unwrap();
+    assert_that!(monitor.state(), eq Ok(ProcessState::Starting));
+}
+
+#[test]
+pub fn partial_context_file_with_final_permission_is_error() {
+    create_test_directory();
+    let path = generate_file_path();
+    let mut owner_lock_path = path;
+    owner_lock_path.push_bytes(b"_owner_lock").unwrap();
+    let mut context_path = path;
+    context_path.push_bytes(b"_context").unwrap();
+
+    let mut context_file = FileBuilder::new(&context_path)
+        .has_ownership(true)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_READ_WRITE)
+        .create()
+        .unwrap();
+    context_file.write(b"x").unwrap();
+    context_file.set_permission(Permission::OWNER_READ).unwrap();
+
+    let _state_file = FileBuilder::new(&path)
+        .has_ownership(true)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_READ_WRITE)
+        .create()
+        .unwrap();
+    let _owner_lock_file = FileBuilder::new(&owner_lock_path)
+        .has_ownership(true)
+        .creation_mode(CreationMode::PurgeAndCreate)
+        .permission(Permission::OWNER_READ_WRITE)
+        .create()
+        .unwrap();
+
+    let monitor = ProcessMonitor::new(&path).unwrap();
+    assert_that!(
+        monitor.state(),
+        eq Err(ProcessMonitorStateError::FailedToAcquireUniqueProcessIdFromContextFile)
+    );
+
+    context_file
+        .set_permission(Permission::OWNER_READ_WRITE)
+        .unwrap();
+}
+
+#[test]
+pub fn relinquish_releases_lock_and_retains_files_for_cleaner() {
+    create_test_directory();
+    let path = generate_file_path();
+    let mut owner_lock_path = path;
+    owner_lock_path.push_bytes(b"_owner_lock").unwrap();
+    let mut context_path = path;
+    context_path.push_bytes(b"_context").unwrap();
+
+    let guard = ProcessGuardBuilder::new().create(&path).unwrap();
+    let monitor = ProcessMonitor::new(&path).unwrap();
+    assert_that!(monitor.state(), eq Ok(ProcessState::Alive));
+
+    guard.relinquish();
+
+    assert_that!(File::does_exist(&path).unwrap(), eq true);
+    assert_that!(File::does_exist(&owner_lock_path).unwrap(), eq true);
+    assert_that!(File::does_exist(&context_path).unwrap(), eq true);
+    assert_that!(monitor.state(), eq Ok(ProcessState::Dead));
+
+    let cleaner = ProcessCleaner::new(&path).unwrap();
+    assert_that!(monitor.state(), eq Ok(ProcessState::CleaningUp));
+    assert_that!(
+        ProcessCleaner::new(&path).err(),
+        eq Some(ProcessCleanerCreateError::ProcessIsBeingCleanedUpOrCrashedDuringCleanup)
+    );
+    drop(cleaner);
+
+    assert_that!(File::does_exist(&path).unwrap(), eq false);
+    assert_that!(File::does_exist(&owner_lock_path).unwrap(), eq false);
+    assert_that!(File::does_exist(&context_path).unwrap(), eq false);
+    assert_that!(monitor.state(), eq Ok(ProcessState::DoesNotExist));
+}
+
+#[test]
+pub fn relinquished_guard_can_be_recreated_after_external_removal() {
+    create_test_directory();
+    let path = generate_file_path();
+    let mut owner_lock_path = path;
+    owner_lock_path.push_bytes(b"_owner_lock").unwrap();
+    let mut context_path = path;
+    context_path.push_bytes(b"_context").unwrap();
+
+    let monitor = ProcessMonitor::new(&path).unwrap();
+    ProcessGuardBuilder::new()
+        .create(&path)
+        .unwrap()
+        .relinquish();
+    assert_that!(monitor.state(), eq Ok(ProcessState::Dead));
+
+    // another process removes the files without touching the tracker of this process
+    for file in [&path, &owner_lock_path, &context_path] {
+        assert_that!(File::remove(file).unwrap(), eq true);
+    }
+    assert_that!(monitor.state(), eq Ok(ProcessState::DoesNotExist));
+
+    let guard = ProcessGuardBuilder::new().create(&path);
+    assert_that!(guard, is_ok);
+    assert_that!(monitor.state(), eq Ok(ProcessState::Alive));
+}

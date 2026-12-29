@@ -227,6 +227,7 @@ impl Abandonable for Cleaner {
 pub struct Token {
     name: FileName,
     config: Configuration,
+    is_relinquished: bool,
 }
 
 impl NamedConcept for Token {
@@ -235,7 +236,31 @@ impl NamedConcept for Token {
     }
 }
 
-impl MonitoringToken for Token {}
+impl MonitoringToken for Token {
+    fn relinquish(mut self) -> bool {
+        let msg = "Failed to relinquish";
+
+        match PROCESS_LOCAL_STORAGE.lock() {
+            Ok(mut guard) => {
+                let full_name = self.config.path_for(&self.name);
+                match guard.get_mut(&full_name) {
+                    Some(v) => *v = MonitoringState::Dead,
+                    None => {
+                        warn!(from self,
+                            "{msg} since the key \"{full_name:?}\" no longer exists.");
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(from self,
+                    "{msg} due to a failure while acquiring the lock. [{e:?}]");
+            }
+        }
+
+        self.is_relinquished = true;
+        true
+    }
+}
 
 impl Abandonable for Token {
     unsafe fn abandon_in_place(mut this: NonNull<Self>) {
@@ -258,6 +283,9 @@ impl Abandonable for Token {
 
 impl Drop for Token {
     fn drop(&mut self) {
+        if self.is_relinquished {
+            return;
+        }
         let msg = "Failed to remove";
 
         let mut guard = fatal_panic!(from self, when PROCESS_LOCAL_STORAGE.lock(),
@@ -344,6 +372,7 @@ impl MonitoringBuilder<ProcessLocalMonitoring> for Builder {
         Ok(Token {
             name: self.name,
             config: self.config,
+            is_relinquished: false,
         })
     }
 

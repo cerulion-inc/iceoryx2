@@ -247,16 +247,16 @@ impl<T: Send + Sync + Debug + ZeroCopySend> Builder<'_, T> {
                     fail!(from self, with DynamicStorageOpenError::DoesNotExist,
                     "{} since a shared memory with that name does not exists.", msg);
                 }
-                Err(SharedMemoryCreationError::InsufficientPermissions) => {
+                Err(SharedMemoryCreationError::InsufficientPermissions)
+                | Err(SharedMemoryCreationError::MemoryMappingCreationError(
+                    MemoryMappingCreationError::MappingSizeIsZero,
+                )) => {
                     if elapsed_time >= self.timeout {
                         fail!(from self, with DynamicStorageOpenError::InitializationNotYetFinalized,
                         "{} since it is not readable - (it is not initialized after {:?}).",
                         msg, self.timeout);
                     }
                 }
-                Err(SharedMemoryCreationError::MemoryMappingCreationError(
-                    MemoryMappingCreationError::MappingSizeIsZero,
-                )) => (),
                 Err(e) => {
                     fail!(from self, with DynamicStorageOpenError::InternalError, "{} since the underlying shared memory could not be opened. Error: {:?}", msg, e);
                 }

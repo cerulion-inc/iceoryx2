@@ -68,6 +68,7 @@ use crate::prelude::AttributeSpecifier;
 use crate::prelude::AttributeVerifier;
 use crate::service;
 use crate::service::__internal_details;
+use crate::service::dynamic_config::DeregisterNodeState;
 use crate::service::dynamic_config::DynamicConfig;
 use crate::service::dynamic_config::MessagingPatternSettings;
 use crate::service::dynamic_config::RegisterNodeResult;
@@ -555,6 +556,10 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                     return Err(e.into());
                 }
                 Ok(None) => {
+                    crate::service::service_lock::try_reclaim_orphan_lock_for_service::<ServiceType>(
+                        self.shared_node.config(),
+                        self.service_config.service_hash(),
+                    );
                     fail!(from self, with ServiceOpenError::DoesNotExist.into(),
                         "{} since the service does not exist.", msg);
                 }
@@ -620,17 +625,34 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                         }
                     };
 
-                    if let Some(service_tag) = service_tag {
-                        service_tag.release_ownership();
-                    }
-
-                    return Ok(service::ServiceState::new(
+                    let service_state = service::ServiceState::new(
                         existing_static_config,
                         self.shared_node.clone(),
                         dynamic_config,
                         static_storage,
                         resource,
-                    ));
+                    );
+
+                    if let Some(service_tag) = service_tag {
+                        service_tag.release_ownership();
+                    } else {
+                        match self.shared_node.create_service_tag(
+                            self,
+                            msg,
+                            self.service_config.service_hash(),
+                        ) {
+                            Ok(Some(recreated_tag)) => recreated_tag.release_ownership(),
+                            Ok(None) => {}
+                            Err(e) => {
+                                drop(service_state);
+                                return Err(
+                                    map_recreate_service_tag_open_error(self, msg, e).into()
+                                );
+                            }
+                        }
+                    }
+
+                    return Ok(service_state);
                 }
             }
         }
@@ -665,6 +687,32 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
 
         match is_service_available()? {
             None => {
+                let mut service_lock =
+                    match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<
+                        ServiceType,
+                    >(
+                        self.shared_node.config(),
+                        self.service_config.service_hash(),
+                        self.shared_node.config().global.creation_timeout,
+                    ) {
+                        Ok(guard) => guard,
+                        Err(crate::service::service_lock::ServiceLockError::Busy) => {
+                            fail!(from self, with ServiceCreateError::IsBeingCreatedByAnotherInstance,
+                                "{} since the service is being created by another instance.", msg);
+                        }
+                        Err(
+                            crate::service::service_lock::ServiceLockError::InsufficientPermissions,
+                        ) => {
+                            fail!(from self, with ServiceCreateError::InsufficientPermissions,
+                                "{} since the static service information could not be created due to insufficient permissions.", msg);
+                        }
+                        Err(crate::service::service_lock::ServiceLockError::InternalError) => {
+                            fail!(from self, with ServiceCreateError::InternalFailure,
+                                "{} since the static service information could not be created due to an internal failure.", msg);
+                        }
+                    };
+                service_lock.arm_unlink_if_no_service();
+
                 prepare_service_config(&mut service_config)?;
                 service_config.attributes = attributes.0.clone();
 
@@ -764,12 +812,53 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                     .registered_services()
                     .add(service_config.service_hash(), node_handle);
 
+                let recreated_tag = if service_tag.is_none() {
+                    match self.shared_node.create_service_tag(
+                        self,
+                        msg,
+                        self.service_config.service_hash(),
+                    ) {
+                        Ok(tag) => tag,
+                        Err(e) => {
+                            let mut no_more_owners = false;
+                            self.shared_node.registered_services().remove(
+                                service_config.service_hash(),
+                                |handle| match dynamic_config.get().deregister_node_id(handle) {
+                                    Ok(DeregisterNodeState::NoMoreOwners) => {
+                                        no_more_owners = true;
+                                    }
+                                    Ok(DeregisterNodeState::HasOwners) => {}
+                                    Err(dereg_err) => {
+                                        warn!(from self,
+                                            "Unable to deregister node {} from service during rollback. [{dereg_err:?}]",
+                                            self.shared_node.id());
+                                    }
+                                },
+                            );
+                            if no_more_owners {
+                                dynamic_config.acquire_ownership();
+                            } else {
+                                unlocked_static_details.release_ownership();
+                                dynamic_config.release_ownership();
+                                release_service_resource_ownership(&resource);
+                                service_lock.disarm_unlink_if_no_service();
+                            }
+                            return Err(map_recreate_service_tag_create_error(self, msg, e));
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 unlocked_static_details.release_ownership();
                 if let Some(service_tag) = service_tag {
                     service_tag.release_ownership();
+                } else if let Some(recreated_tag) = recreated_tag {
+                    recreated_tag.release_ownership();
                 }
                 dynamic_config.release_ownership();
                 release_service_resource_ownership(&resource);
+                service_lock.disarm_unlink_if_no_service();
 
                 Ok(service::ServiceState::new(
                     service_config,
@@ -1033,5 +1122,108 @@ impl<ServiceType: service::Service> BuilderWithServiceType<ServiceType> {
                     .create_locked(),
                     "Failed to create static service information since the underlying static storage could not be created."),
         )
+    }
+}
+
+fn map_recreate_service_tag_open_error<T: Debug>(
+    origin: &T,
+    msg: &str,
+    err: StaticStorageCreateError,
+) -> ServiceOpenError {
+    match err {
+        StaticStorageCreateError::InsufficientPermissions => {
+            warn!(from origin, "{msg} due to insufficient permissions to recreate the node's service tag.");
+            ServiceOpenError::InsufficientPermissions
+        }
+        StaticStorageCreateError::Interrupt => {
+            warn!(from origin, "{msg} since an interrupt signal was raised while recreating the node's service tag.");
+            ServiceOpenError::Interrupt
+        }
+        e => {
+            warn!(from origin, "{msg} since the service tag could not be recreated. [{e:?}]");
+            ServiceOpenError::UnableToCreateServiceTag
+        }
+    }
+}
+
+fn map_recreate_service_tag_create_error<T: Debug>(
+    origin: &T,
+    msg: &str,
+    err: StaticStorageCreateError,
+) -> ServiceCreateError {
+    match err {
+        StaticStorageCreateError::InsufficientPermissions => {
+            warn!(from origin, "{msg} due to insufficient permissions to recreate the node's service tag.");
+            ServiceCreateError::InsufficientPermissions
+        }
+        StaticStorageCreateError::Interrupt => {
+            warn!(from origin, "{msg} since an interrupt signal was raised while recreating the node's service tag.");
+            ServiceCreateError::Interrupt
+        }
+        e => {
+            warn!(from origin, "{msg} since the service tag could not be recreated. [{e:?}]");
+            ServiceCreateError::UnableToCreateServiceTag
+        }
+    }
+}
+
+#[cfg(test)]
+mod recreate_service_tag_tests {
+    use super::{
+        ServiceCreateError, ServiceOpenError, StaticStorageCreateError,
+        map_recreate_service_tag_create_error, map_recreate_service_tag_open_error,
+    };
+
+    #[test]
+    fn recreate_service_tag_errors_map_cleanly_on_open_and_create_paths() {
+        assert_eq!(
+            map_recreate_service_tag_open_error(
+                &"test",
+                "open",
+                StaticStorageCreateError::InsufficientPermissions
+            ),
+            ServiceOpenError::InsufficientPermissions
+        );
+        assert_eq!(
+            map_recreate_service_tag_open_error(
+                &"test",
+                "open",
+                StaticStorageCreateError::Interrupt
+            ),
+            ServiceOpenError::Interrupt
+        );
+        assert_eq!(
+            map_recreate_service_tag_open_error(
+                &"test",
+                "open",
+                StaticStorageCreateError::InternalError
+            ),
+            ServiceOpenError::UnableToCreateServiceTag
+        );
+
+        assert_eq!(
+            map_recreate_service_tag_create_error(
+                &"test",
+                "create",
+                StaticStorageCreateError::InsufficientPermissions
+            ),
+            ServiceCreateError::InsufficientPermissions
+        );
+        assert_eq!(
+            map_recreate_service_tag_create_error(
+                &"test",
+                "create",
+                StaticStorageCreateError::Interrupt
+            ),
+            ServiceCreateError::Interrupt
+        );
+        assert_eq!(
+            map_recreate_service_tag_create_error(
+                &"test",
+                "create",
+                StaticStorageCreateError::InternalError
+            ),
+            ServiceCreateError::UnableToCreateServiceTag
+        );
     }
 }

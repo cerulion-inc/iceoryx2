@@ -149,7 +149,7 @@ use core::ptr::NonNull;
 use core::time::Duration;
 use iceoryx2_bb_concurrency::atomic::Ordering;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -168,18 +168,24 @@ use iceoryx2_bb_elementary_traits::zero_copy_send::ZeroCopySend;
 use iceoryx2_bb_posix::adaptive_wait::{AdaptiveWaitBuilder, AdaptiveWaitStrategy};
 use iceoryx2_bb_posix::clock::Time;
 use iceoryx2_bb_posix::clock::{NanosleepError, nanosleep};
+use iceoryx2_bb_posix::directory::{Directory, DirectoryOpenError, DirectoryReadError};
+use iceoryx2_bb_posix::file_type::FileType;
+use iceoryx2_bb_posix::metadata::MetadataFromPathError;
 use iceoryx2_bb_posix::mutex::Handle;
 use iceoryx2_bb_posix::mutex::Mutex;
 use iceoryx2_bb_posix::mutex::MutexBuilder;
 use iceoryx2_bb_posix::mutex::MutexHandle;
 use iceoryx2_bb_posix::mutex::MutexType;
+use iceoryx2_bb_posix::permission::Permission;
 use iceoryx2_bb_posix::process::Process;
 use iceoryx2_bb_posix::process::ProcessId;
 use iceoryx2_bb_posix::signal::SignalHandler;
 use iceoryx2_bb_system_types::file_name::FileName;
 use iceoryx2_cal::bag::BagFamily;
 use iceoryx2_cal::bag::BagHandleFamily;
-use iceoryx2_cal::named_concept::{NamedConceptPathHintRemoveError, NamedConceptRemoveError};
+use iceoryx2_cal::named_concept::{
+    NamedConceptConfiguration, NamedConceptPathHintRemoveError, NamedConceptRemoveError,
+};
 use iceoryx2_cal::{
     monitoring::*, named_concept::NamedConceptListError, serialize::*, static_storage::*,
 };
@@ -629,9 +635,13 @@ impl<Service: service::Service> DeadNodeView<Service> {
                         "{} since the monitor cleaner lock could not be acquired.", msg);
 
         let mut cleanup_failure = Ok(());
+        let mut any_service_busy = false;
         let remove_node_from_service = |service_hash: &ServiceHash| {
             match Service::__internal_remove_node_from_service(self.id(), service_hash, config) {
-                Ok(()) => (),
+                Ok(true) => (),
+                Ok(false) => {
+                    any_service_busy = true;
+                }
                 Err(ServiceRemoveNodeError::VersionMismatch) => {
                     cleanup_failure = Err(NodeCleanupFailure::VersionMismatch);
                     debug!(from self,
@@ -671,7 +681,14 @@ impl<Service: service::Service> DeadNodeView<Service> {
             }
         };
 
-        cleanup_failure?;
+        if any_service_busy {
+            cleaner.abandon();
+            return Err(NodeCleanupFailure::AnotherInstanceIsCleaningUpTheNode);
+        }
+        if let Err(e) = cleanup_failure {
+            cleaner.abandon();
+            return Err(e);
+        }
 
         // remove the port tags last, after the ports have been removed from the service;
         // now, everything not belonging to a service can be removed
@@ -717,9 +734,12 @@ impl<Service: service::Service> DeadNodeView<Service> {
             }
         }
 
-        cleanup_failure?;
+        if let Err(e) = cleanup_failure {
+            cleaner.abandon();
+            return Err(e);
+        }
 
-        match remove_node::<Service>(*self.id(), config) {
+        match remove_node::<Service>(*self.id(), config, true) {
             Ok(_) => {
                 drop(cleaner);
                 Ok(())
@@ -770,12 +790,69 @@ impl<Service: service::Service> DeadNodeView<Service> {
     }
 }
 
+fn list_including_unfinished<Service: service::Service>(
+    config: &<Service::StaticStorage as NamedConceptMgmt>::Configuration,
+) -> Result<Vec<FileName>, NamedConceptListError> {
+    let mut names = <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config)?;
+    if !Service::__internal_uses_filesystem_service_lock() {
+        return Ok(names);
+    }
+    let path = config.get_path_hint();
+
+    match Directory::does_exist(path) {
+        Ok(true) => (),
+        Ok(false) => return Ok(names),
+        Err(MetadataFromPathError::InsufficientPermissions) => {
+            return Err(NamedConceptListError::InsufficientPermissions);
+        }
+        Err(_) => {
+            return Err(NamedConceptListError::InternalError);
+        }
+    }
+
+    let directory = match Directory::new(path) {
+        Ok(directory) => directory,
+        Err(DirectoryOpenError::InsufficientPermissions) => {
+            return Err(NamedConceptListError::InsufficientPermissions);
+        }
+        Err(DirectoryOpenError::DoesNotExist) => return Ok(names),
+        Err(_) => return Err(NamedConceptListError::InternalError),
+    };
+
+    let entries = match directory.contents() {
+        Ok(entries) => entries,
+        Err(DirectoryReadError::InsufficientPermissions) => {
+            return Err(NamedConceptListError::InsufficientPermissions);
+        }
+        Err(_) => return Err(NamedConceptListError::InternalError),
+    };
+
+    for entry in &entries {
+        let metadata = entry.metadata();
+        if metadata.file_type() == FileType::File
+            && metadata.permission() == Permission::OWNER_READ_WRITE
+            && let Some(name) = config.extract_name_from_file(entry.name())
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+
+    Ok(names)
+}
+
 fn acquire_all_node_detail_storages<Service: service::Service>(
     origin: &str,
     config: &<Service::StaticStorage as NamedConceptMgmt>::Configuration,
+    include_unfinished: bool,
 ) -> Result<Vec<FileName>, NodeCleanupFailure> {
     let msg = "Unable to list all node detail storages";
-    match <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config) {
+    let list_result = if include_unfinished {
+        list_including_unfinished::<Service>(config)
+    } else {
+        <Service::StaticStorage as NamedConceptMgmt>::list_cfg(config)
+    };
+    match list_result {
         Ok(v) => Ok(v),
         Err(NamedConceptListError::InsufficientPermissions) => {
             fail!(from origin, with NodeCleanupFailure::InsufficientPermissions,
@@ -838,6 +915,7 @@ fn remove_node_details_directory<Service: service::Service>(
 fn remove_node<Service: service::Service>(
     id: UniqueNodeId,
     config: &Config,
+    include_unfinished: bool,
 ) -> Result<bool, NodeCleanupFailure> {
     let origin = format!(
         "remove_node<{}>({:?})",
@@ -846,7 +924,8 @@ fn remove_node<Service: service::Service>(
     );
 
     let details_config = node_details_config::<Service>(config, &id);
-    let detail_storages = acquire_all_node_detail_storages::<Service>(&origin, &details_config)?;
+    let detail_storages =
+        acquire_all_node_detail_storages::<Service>(&origin, &details_config, include_unfinished)?;
     remove_detail_storages::<Service>(&origin, detail_storages, &details_config)?;
     remove_node_details_directory::<Service>(config, &id)?;
 
@@ -854,8 +933,14 @@ fn remove_node<Service: service::Service>(
 }
 
 #[derive(Debug)]
+struct RegisteredServicesState<BagHandle: BagHandleFamily> {
+    services: BTreeMap<ServiceHash, (BagHandle, u64)>,
+    deferred_cleanups: BTreeSet<ServiceHash>,
+}
+
+#[derive(Debug)]
 pub(crate) struct RegisteredServices<BagHandle: BagHandleFamily> {
-    handle: MutexHandle<BTreeMap<ServiceHash, (BagHandle, u64)>>,
+    handle: MutexHandle<RegisteredServicesState<BagHandle>>,
 }
 
 impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
@@ -868,7 +953,13 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             when MutexBuilder::new()
                 .is_interprocess_capable(false)
                 .mutex_type(MutexType::Normal)
-                .create(BTreeMap::new(), &handle),
+                .create(
+                    RegisteredServicesState {
+                        services: BTreeMap::new(),
+                        deferred_cleanups: BTreeSet::new(),
+                    },
+                    &handle,
+                ),
             "Failed to create mutex"
         );
 
@@ -894,7 +985,8 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             "Failed to lock mutex"
         );
 
-        Self::insert(&mut guard, *service_hash, handle);
+        guard.deferred_cleanups.remove(service_hash);
+        Self::insert(&mut guard.services, *service_hash, handle);
     }
 
     pub(crate) fn add_or<F: FnMut() -> Result<BagHandle, OpenDynamicStorageFailure>>(
@@ -908,15 +1000,16 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
             "Failed to lock mutex"
         );
 
-        match guard.get_mut(service_hash) {
+        match guard.services.get_mut(service_hash) {
             Some(entry) => {
                 entry.1 += 1;
             }
             None => {
                 let new_handle = or_callback()?;
-                Self::insert(&mut guard, *service_hash, new_handle);
+                Self::insert(&mut guard.services, *service_hash, new_handle);
             }
         };
+        guard.deferred_cleanups.remove(service_hash);
         Ok(())
     }
 
@@ -927,11 +1020,11 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
     ) {
         let mut guard = self.mutex().lock().expect("Failed to lock mutex");
 
-        if let Some(entry) = guard.get_mut(service_hash) {
+        if let Some(entry) = guard.services.get_mut(service_hash) {
             entry.1 -= 1;
             if entry.1 == 0 {
                 let handle = entry.0;
-                guard.remove(service_hash);
+                guard.services.remove(service_hash);
                 cleanup_call(handle);
             }
         } else {
@@ -942,7 +1035,30 @@ impl<BagHandle: BagHandleFamily> RegisteredServices<BagHandle> {
         drop(guard);
     }
 
-    fn mutex(&self) -> Mutex<'_, '_, BTreeMap<ServiceHash, (BagHandle, u64)>> {
+    pub(crate) fn mark_deferred_cleanup(&self, service_hash: &ServiceHash) {
+        let mut guard = self.mutex().lock().expect("Failed to lock mutex");
+        if !guard.services.contains_key(service_hash) {
+            guard.deferred_cleanups.insert(*service_hash);
+        }
+    }
+
+    pub(crate) fn remove_tag_if_unregistered<F: FnOnce()>(&self, service_hash: &ServiceHash, f: F) {
+        let guard = self.mutex().lock().expect("Failed to lock mutex");
+        if !guard.services.contains_key(service_hash)
+            && !guard.deferred_cleanups.contains(service_hash)
+        {
+            f();
+        }
+    }
+
+    pub(crate) fn take_deferred_cleanups(&self) -> Vec<ServiceHash> {
+        let mut guard = self.mutex().lock().expect("Failed to lock mutex");
+        let pending: Vec<ServiceHash> = guard.deferred_cleanups.iter().copied().collect();
+        guard.deferred_cleanups.clear();
+        pending
+    }
+
+    fn mutex(&self) -> Mutex<'_, '_, RegisteredServicesState<BagHandle>> {
         // Safe - the mutex is initialized when constructing the struct and
         // not interacted with by anything else.
         unsafe { Mutex::from_handle(&self.handle) }
@@ -1024,12 +1140,34 @@ impl<Service: service::Service> Drop for SharedNodeState<Service> {
     fn drop(&mut self) {
         let config = self.details.config();
         if self.monitoring_token.get_mut().is_some() {
+            let deferred = self.registered_services.take_deferred_cleanups();
+            let mut any_deferred_failed = false;
+            for service_hash in deferred {
+                match Service::__internal_remove_node_from_service(&self.id, &service_hash, config)
+                {
+                    Ok(true) => (),
+                    Ok(false) | Err(_) => {
+                        any_deferred_failed = true;
+                    }
+                }
+            }
+
             if config.global.node.cleanup_dead_nodes_on_destruction {
                 self.blocking_cleanup_dead_nodes(Duration::ZERO);
             }
 
-            warn!(from self, when remove_node::<Service>(self.id, config),
-                "Unable to remove node resources.");
+            if any_deferred_failed
+                && let Some(token) = self.monitoring_token.get_mut().take()
+                && token.relinquish()
+            {
+                self.details_storage.release_ownership();
+                warn!(from self,
+                    "Preserving node {:?} monitoring and service tag files so dead-node cleanup can reclaim an orphaned static service file once the service lock is released.",
+                    self.id);
+            } else {
+                warn!(from self, when remove_node::<Service>(self.id, config, false),
+                    "Unable to remove node resources.");
+            }
         }
 
         trace!(from self, "removed");
@@ -1475,9 +1613,8 @@ impl<Service: service::Service> Node<Service> {
     ) -> Result<(), NodeReadPortTagsFailure> {
         let origin = "Node::service_tags()";
         let msg = format!("Unable to acquire all port tags of the node {node_id:?}");
-        match <Service::StaticStorage as NamedConceptMgmt>::list_cfg(&port_tag_config::<Service>(
-            config, node_id,
-        )) {
+        let tag_cfg = port_tag_config::<Service>(config, node_id);
+        match list_including_unfinished::<Service>(&tag_cfg) {
             Ok(tags) => {
                 for tag in &tags {
                     if let Ok(v) = tag.to_string().parse::<u128>() {
@@ -1508,9 +1645,8 @@ impl<Service: service::Service> Node<Service> {
     ) -> Result<(), NodeReadServiceTagsFailure> {
         let origin = "Node::service_tags()";
         let msg = format!("Unable to acquire all service tags of the node {node_id:?}");
-        match <Service::StaticStorage as NamedConceptMgmt>::list_cfg(
-            &service_tag_config::<Service>(config, node_id),
-        ) {
+        let tag_cfg = service_tag_config::<Service>(config, node_id);
+        match list_including_unfinished::<Service>(&tag_cfg) {
             Ok(tags) => {
                 for tag in &tags {
                     if let Ok(v) = tag.try_into() {

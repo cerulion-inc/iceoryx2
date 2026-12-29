@@ -670,6 +670,29 @@ struct StateFiles {
     context: Option<File>,
 }
 
+impl StateFiles {
+    fn release_without_removing(&mut self) {
+        let msg = "Unable to release state files";
+        let state_path = self.state.as_ref().and_then(|f| f.path()).cloned();
+        // Must be held until all files are closed. Closing them releases every lock this process
+        // holds on them, including the lock of a ProcessCleaner created in the meantime.
+        let mut lock_guard = fatal_panic!(from self, when PROCESS_STATE_TRACKING.lock(),
+            "This should never happen. {msg} since the global mutex could not be locked.");
+
+        for file in [&mut self.state, &mut self.owner_lock, &mut self.context] {
+            if let Some(f) = file.take() {
+                f.release_ownership();
+            }
+        }
+
+        // The files can be removed by another process which cannot update this tracker, therefore
+        // the state must be derived from the files from now on.
+        if let Some(path) = &state_path {
+            lock_guard.remove(path);
+        }
+    }
+}
+
 impl Abandonable for StateFiles {
     unsafe fn abandon_in_place(mut this: NonNull<Self>) {
         let msg = "Unable to abandon state files";
@@ -844,6 +867,20 @@ impl ProcessGuard {
         Ok(result)
     }
 
+    /// Releases the monitoring lock without removing the underlying state files,
+    /// marking the process state as dead so stale resources can be cleaned up later.
+    /// Unlike [`Abandonable::abandon`], I/O errors are logged instead of panicking.
+    pub fn relinquish(mut self) {
+        let msg = "Unable to mark process state context as dead";
+        if let Some(context) = self.files.context.as_mut()
+            && let Err(e) = context.write_val_at(0, &UniqueProcessId::new_zeroed())
+        {
+            warn!(from self, "{msg} since the context file could not be overridden with zeros. [{e:?}]");
+        }
+
+        self.files.release_without_removing();
+    }
+
     /// Returns the [`FilePath`] under which the underlying file is stored.
     pub fn path(&self) -> &FilePath {
         self.files
@@ -1016,19 +1053,23 @@ impl ProcessMonitor {
         };
 
         if let Some(context_file) = Self::open_file(self, &self.context_path, AccessMode::Read)? {
-            let other_process_id: UniqueProcessId = match context_file.read_val() {
-                Ok(v) => v,
-                Err(e) => {
-                    fail!(from self, with ProcessMonitorStateError::FailedToAcquireUniqueProcessIdFromContextFile,
-                              "{msg} since the unique process id contained in the owner lock file could not be read. [{e:?}]");
-                }
+            let is_empty = match context_file.metadata() {
+                Ok(metadata) => metadata.size() == 0,
+                Err(_) => false,
             };
+            if !is_empty {
+                let other_process_id: UniqueProcessId = match context_file.read_val() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fail!(from self, with ProcessMonitorStateError::FailedToAcquireUniqueProcessIdFromContextFile,
+                                  "{msg} since the unique process id contained in the owner lock file could not be read. [{e:?}]");
+                    }
+                };
 
-            if my_process_id == other_process_id {
-                return Ok(ProcessState::Alive);
+                if my_process_id == other_process_id {
+                    return Ok(ProcessState::Alive);
+                }
             }
-
-            other_process_id
         } else {
             return Ok(ProcessState::DoesNotExist);
         };
@@ -1277,7 +1318,11 @@ impl ProcessCleaner {
         owner_lock_file.acquire_ownership();
         lock_guard
             .entry(*path)
-            .and_modify(|v| v.state = ProcessState::CleaningUp);
+            .and_modify(|v| v.state = ProcessState::CleaningUp)
+            .or_insert(ProcessStateTracker {
+                state: ProcessState::CleaningUp,
+                owned_by_process: false,
+            });
         Ok(Self {
             files: StateFiles {
                 state: Some(state_file),

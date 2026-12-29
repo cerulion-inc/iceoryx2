@@ -255,6 +255,16 @@ pub mod marker;
 
 pub(crate) mod config_scheme;
 pub(crate) mod naming_scheme;
+pub(crate) mod service_lock;
+
+#[doc(hidden)]
+#[cfg(all(unix, feature = "std"))]
+pub fn __internal_service_lock_path(
+    config: &crate::config::Config,
+    service_hash: &service_hash::ServiceHash,
+) -> Option<std::path::PathBuf> {
+    service_lock::service_lock_path(config, service_hash)
+}
 
 #[doc(hidden)]
 pub mod resource;
@@ -447,17 +457,57 @@ pub struct ServiceDetails<S: Service> {
     pub dynamic_details: Option<ServiceDynamicDetails<S>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ServiceTagDropGuard<S: Service> {
+    shared_node: Option<SharedNode<S>>,
+    service_hash: ServiceHash,
+}
+
+impl<S: Service> ServiceTagDropGuard<S> {
+    fn new(service_hash: ServiceHash) -> Self {
+        Self {
+            shared_node: None,
+            service_hash,
+        }
+    }
+
+    fn arm(&mut self, shared_node: SharedNode<S>) {
+        self.shared_node = Some(shared_node);
+    }
+}
+
+impl<S: Service> Drop for ServiceTagDropGuard<S> {
+    fn drop(&mut self) {
+        let Some(shared_node) = self.shared_node.as_ref() else {
+            return;
+        };
+        let origin = "ServiceState::drop()";
+        let node_id = *shared_node.id();
+        let config = shared_node.config();
+        shared_node
+            .registered_services()
+            .remove_tag_if_unregistered(&self.service_hash, || {
+                if let Err(e) = remove_service_tag::<S>(&node_id, &self.service_hash, config) {
+                    debug!(from origin, "The service tag could not be removed from the node {:?} ({:?}).",
+                            &node_id, e);
+                }
+            });
+    }
+}
+
 /// Represents the [`Service`]s state.
 #[derive(Debug)]
 pub struct ServiceState<S: Service, R: ServiceResource> {
     pub(crate) dynamic_storage: S::DynamicStorage<DynamicConfig<S::Bag>>,
     pub(crate) additional_resource: R,
+    // IMPORTANT: Drop order is dynamic_storage -> additional_resource -> static_storage (.service)
+    // -> service_lock (.service_lock) -> service_tag_guard (.service_tag) -> shared_node (node).
+    // Holding service_lock until after static_storage drops keeps the lock until .service is gone.
+    pub(crate) static_storage: S::StaticStorage,
+    service_lock: Option<crate::service::service_lock::ServiceLockGuard>,
+    service_tag_guard: ServiceTagDropGuard<S>,
     pub(crate) static_config: StaticConfig,
     pub(crate) shared_node: SharedNode<S>,
-
-    // IMPORTANT: The static service config must be removed last since it contains the details about all
-    // other resources that also have to be removed. If this is removed earlier, those resources are leaked.
-    pub(crate) static_storage: S::StaticStorage,
 }
 
 impl<S: Service, R: ServiceResource> Abandonable for ServiceState<S, R> {
@@ -523,12 +573,15 @@ impl<S: Service, R: ServiceResource> ServiceState<S, R> {
         static_storage: S::StaticStorage,
         additional_resource: R,
     ) -> Self {
+        let service_tag_guard = ServiceTagDropGuard::new(*static_config.service_hash());
         let new_self = Self {
+            dynamic_storage,
+            additional_resource,
+            static_storage,
+            service_lock: None,
+            service_tag_guard,
             static_config,
             shared_node,
-            dynamic_storage,
-            static_storage,
-            additional_resource,
         };
         trace!(from "Service::open()", "open service: {} ({:?})",
             new_self.static_config.name(), new_self.static_config.service_hash());
@@ -540,16 +593,17 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
     fn drop(&mut self) {
         let origin = "ServiceState::drop()";
         let hash = self.static_config.service_hash();
+        let mut removed_last_local_ref = false;
+        let mut no_more_owners = false;
         self.shared_node.registered_services().remove(hash, |handle| {
+            removed_last_local_ref = true;
             match self.dynamic_storage.get().deregister_node_id(handle) {
                 Ok(DeregisterNodeState::HasOwners) => {
                     trace!(from origin, "close service: {} ({:?})",
                             self.static_config.name(), hash);
                 }
                 Ok(DeregisterNodeState::NoMoreOwners) => {
-                    self.static_storage.acquire_ownership();
-                    self.dynamic_storage.acquire_ownership();
-                    self.additional_resource.acquire_ownership();
+                    no_more_owners = true;
                     trace!(from origin, "close and remove service: {} ({:?})",
                             self.static_config.name(), hash);
                 }
@@ -558,16 +612,68 @@ impl<S: Service, R: ServiceResource> Drop for ServiceState<S, R> {
                         "Unable to deregister node {} from service. This could indicate a corrupted system! [{e:?}]", self.shared_node.id())
                 }
             }
-
-            // The service tag must be removed after the node was deregistered from the dynamic
-            // config. If this is reordered one has to search through all available services to
-            // ensure that the node is not connected to another service.
-            if let Err(e) = remove_service_tag::<S>(self.shared_node.id(), hash, self.shared_node.config())
-            {
-                debug!(from origin, "The service tag could not be removed from the node {:?} ({:?}).",
-                        self.shared_node.id(), e);
-            }
         });
+
+        let mut arm_tag_removal = removed_last_local_ref;
+        if no_more_owners {
+            self.dynamic_storage.acquire_ownership();
+            self.additional_resource.acquire_ownership();
+            let config = self.shared_node.config();
+            match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
+                config,
+                hash,
+                config.global.creation_timeout,
+            ) {
+                Ok(mut guard) => {
+                    match read_static_service_config::<S>(config, hash) {
+                        Ok(Some(ref current))
+                            if current.unique_service_id()
+                                == self.static_config.unique_service_id() =>
+                        {
+                            self.static_storage.acquire_ownership();
+                            guard.arm_unlink_if_no_service();
+                        }
+                        Ok(_) => {}
+                        Err(read_err) => {
+                            self.shared_node
+                                .registered_services()
+                                .mark_deferred_cleanup(hash);
+                            arm_tag_removal = false;
+                            warn!(from origin,
+                                "Unable to verify static service config ownership while closing service {} ({:?}) [{:?}]. Preserving service tag for deferred or dead-node cleanup.",
+                                self.static_config.name(), hash, read_err);
+                        }
+                    }
+                    self.service_lock = Some(guard);
+                }
+                Err(e) => {
+                    let should_defer = match read_static_service_config::<S>(config, hash) {
+                        Ok(Some(ref current)) => {
+                            current.unique_service_id() == self.static_config.unique_service_id()
+                        }
+                        Ok(None) => false,
+                        Err(_) => true,
+                    };
+                    if should_defer {
+                        self.shared_node
+                            .registered_services()
+                            .mark_deferred_cleanup(hash);
+                        arm_tag_removal = false;
+                    }
+                    warn!(from origin,
+                        "Unable to acquire service lock while closing service {} ({:?}) [{:?}]. Leaving static service config untouched to avoid removing another live creator's service file.",
+                        self.static_config.name(), hash, e);
+                }
+            }
+        }
+
+        // Tag removal runs via service_tag_guard after dynamic_storage, additional_resource,
+        // and static_storage have been dropped and unlinked. If our own .service file could
+        // not be removed due to lock contention, keep the tag so node shutdown or dead-node
+        // cleanup can still reclaim it.
+        if arm_tag_removal {
+            self.service_tag_guard.arm(self.shared_node.clone());
+        }
     }
 }
 
@@ -656,7 +762,44 @@ pub mod internal {
         trace!(from origin, "Send dead node signal on service {}.", service_name);
     }
 
+    pub(crate) fn try_acquire_force_remove_lock<S: Service>(
+        origin: &str,
+        msg: &str,
+        service_hash: &ServiceHash,
+        config: &config::Config,
+    ) -> Result<Option<crate::service::service_lock::ServiceLockGuard>, ServiceRemoveError> {
+        if S::__internal_uses_filesystem_service_lock()
+            && crate::service::service_lock::static_service_file_is_absent(config, service_hash)
+        {
+            return Ok(None);
+        }
+        let mut service_lock =
+            match crate::service::service_lock::ServiceLockGuard::try_lock_with_timeout::<S>(
+                config,
+                service_hash,
+                config.global.creation_timeout,
+            ) {
+                Ok(guard) => guard,
+                Err(crate::service::service_lock::ServiceLockError::InsufficientPermissions) => {
+                    fail!(from origin, with ServiceRemoveError::InsufficientPermissions,
+                        "{msg} since the service lock could not be acquired due to insufficient permissions.");
+                }
+                Err(crate::service::service_lock::ServiceLockError::Busy)
+                | Err(crate::service::service_lock::ServiceLockError::InternalError) => {
+                    fail!(from origin, with ServiceRemoveError::InternalError,
+                        "{msg} since the service lock could not be acquired.");
+                }
+            };
+        service_lock.arm_unlink_if_no_service();
+        Ok(Some(service_lock))
+    }
+
     pub trait ServiceInternal<S: Service> {
+        #[doc(hidden)]
+        fn __internal_uses_filesystem_service_lock() -> bool {
+            true
+        }
+
         /// # Safety
         ///
         /// * No other process shall using the service currently.
@@ -671,7 +814,13 @@ pub mod internal {
             let msg = format!("Unable to remove all resources of the service \"{service_name}\"");
             let service_hash =
                 ServiceHash::new::<S::ServiceNameHasher>(service_name, messaging_pattern);
-            match read_static_service_config::<S>(config, &service_hash) {
+            let Some(service_lock) =
+                try_acquire_force_remove_lock::<S>(origin, &msg, &service_hash, config)?
+            else {
+                return Ok(false);
+            };
+
+            let result = match read_static_service_config::<S>(config, &service_hash) {
                 Ok(Some(static_config)) => {
                     unsafe { S::__internal_remove_service(&static_config, config)? };
 
@@ -697,7 +846,9 @@ pub mod internal {
                         }
                     }
                 }
-            }
+            };
+            drop(service_lock);
+            result
         }
 
         /// # Safety
@@ -781,14 +932,33 @@ pub mod internal {
             node_id: &UniqueNodeId,
             service_hash: &ServiceHash,
             config: &config::Config,
-        ) -> Result<(), ServiceRemoveNodeError> {
+        ) -> Result<bool, ServiceRemoveNodeError> {
             let origin =
                 format!("Service::remove_node_from_service({node_id:?}, {service_hash:?})");
             let msg = "Unable to remove node from service";
 
+            let mut service_lock = match crate::service::service_lock::ServiceLockGuard::try_lock::<S>(
+                config,
+                service_hash,
+            ) {
+                Ok(guard) => guard,
+                Err(crate::service::service_lock::ServiceLockError::Busy) => {
+                    return Ok(false);
+                }
+                Err(crate::service::service_lock::ServiceLockError::InsufficientPermissions) => {
+                    fail!(from origin, with ServiceRemoveNodeError::InsufficientPermissions,
+                            "{msg} since the service tag could not be removed due to insufficient permissions.");
+                }
+                Err(crate::service::service_lock::ServiceLockError::InternalError) => {
+                    fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                            "{msg} since the service tag could not be removed due to an internal error.");
+                }
+            };
+            service_lock.arm_unlink_if_no_service();
+
             let remove_service_tag = || match remove_service_tag::<S>(node_id, service_hash, config)
             {
-                Ok(()) | Err(ServiceRemoveTagError::AlreadyRemoved) => Ok(()),
+                Ok(()) | Err(ServiceRemoveTagError::AlreadyRemoved) => Ok(true),
                 Err(ServiceRemoveTagError::InsufficientPermissions) => {
                     fail!(from origin, with ServiceRemoveNodeError::InsufficientPermissions,
                         "{msg} since the service tag could not be removed due to insufficient permissions.");
@@ -803,12 +973,87 @@ pub mod internal {
                 }
             };
 
-            let static_config = match read_static_service_config::<S>(config, service_hash) {
-                Ok(Some(config)) => config,
-                Ok(None) => {
+            let static_config = match read_static_service_config_state::<S>(config, service_hash) {
+                Ok(StaticServiceConfigState::Present(config)) => config,
+                Ok(StaticServiceConfigState::Missing) => {
                     warn!(from origin, "Trying to remove node {} from non-existing service {}",
                         node_id, service_hash);
                     return remove_service_tag();
+                }
+                Ok(StaticServiceConfigState::Unfinished) => {
+                    #[cfg(all(unix, feature = "std"))]
+                    {
+                        if !S::__internal_uses_filesystem_service_lock() {
+                            warn!(from origin,
+                                "Skipping removal of unfinished local service {service_hash} for dead node {node_id}.");
+                            return Ok(false);
+                        }
+                        let static_storage_config =
+                            config_scheme::static_config_storage_config::<S>(config);
+                        let name = static_config_name(service_hash);
+                        let Some(initial_id) =
+                            unfinished_static_service_identity::<S>(&static_storage_config, &name)
+                        else {
+                            return match read_static_service_config_state::<S>(config, service_hash)
+                            {
+                                Ok(StaticServiceConfigState::Missing) => remove_service_tag(),
+                                Ok(
+                                    StaticServiceConfigState::Present(_)
+                                    | StaticServiceConfigState::Unfinished,
+                                ) => Ok(false),
+                                Err(e) => {
+                                    fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                                        "{msg} since the static service config could not be read. [{e:?}]");
+                                }
+                            };
+                        };
+                        if has_possible_live_creator_tag::<S>(config, node_id, service_hash, None) {
+                            return Ok(false);
+                        }
+                        match read_static_service_config_state::<S>(config, service_hash) {
+                            Ok(StaticServiceConfigState::Missing) => return remove_service_tag(),
+                            Ok(StaticServiceConfigState::Present(_)) => return Ok(false),
+                            Ok(StaticServiceConfigState::Unfinished) => {}
+                            Err(e) => {
+                                fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                                    "{msg} since the static service config could not be read. [{e:?}]");
+                            }
+                        }
+                        if unfinished_static_service_identity::<S>(&static_storage_config, &name)
+                            != Some(initial_id)
+                        {
+                            return Ok(false);
+                        }
+                        // The function that deletes the file is marked `unsafe` because nobody may be
+                        // using the topic. We call it only while holding the topic's lock, after
+                        // checking that no live node has a tag for it, so nobody can be creating or
+                        // using it.
+                        let remove_res = unsafe {
+                            <S::StaticStorage as NamedConceptMgmt>::remove_cfg(
+                                &name,
+                                &static_storage_config,
+                            )
+                        };
+                        match remove_res {
+                            Ok(_) => return remove_service_tag(),
+                            Err(NamedConceptRemoveError::InsufficientPermissions) => {
+                                fail!(from origin, with ServiceRemoveNodeError::InsufficientPermissions,
+                                    "{msg} since the unfinished static service config could not be removed due to insufficient permissions.");
+                            }
+                            Err(e) => {
+                                fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                                    "{msg} since the unfinished static service config could not be removed. [{e:?}]");
+                            }
+                        }
+                    }
+                    #[cfg(not(all(unix, feature = "std")))]
+                    {
+                        // Without the per-service lock an unfinished static service file cannot be
+                        // removed safely. Leave it untouched and only remove the service tag.
+                        warn!(from origin, "Trying to remove node {} from non-existing service {}",
+                            node_id, service_hash);
+                        return remove_service_tag();
+                    }
                 }
                 Err(e) => {
                     fail!(from origin, with ServiceRemoveNodeError::InternalError,
@@ -822,6 +1067,50 @@ pub mod internal {
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => {
+                    let current_static = match read_static_service_config::<S>(config, service_hash)
+                    {
+                        Ok(Some(c)) => c,
+                        Ok(None) => return remove_service_tag(),
+                        Err(e) => {
+                            fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                                "{msg} since the static service config could not be read. [{e:?}]");
+                        }
+                    };
+                    if current_static.unique_service_id() != static_config.unique_service_id() {
+                        return remove_service_tag();
+                    }
+                    if has_possible_live_creator_tag::<S>(
+                        config,
+                        node_id,
+                        service_hash,
+                        Some(current_static.unique_service_id()),
+                    ) {
+                        return Ok(false);
+                    }
+                    let latest_static = match read_static_service_config::<S>(config, service_hash)
+                    {
+                        Ok(Some(c)) => c,
+                        Ok(None) => return remove_service_tag(),
+                        Err(e) => {
+                            fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                                "{msg} since the static service config could not be read. [{e:?}]");
+                        }
+                    };
+                    if latest_static.unique_service_id() != static_config.unique_service_id() {
+                        return remove_service_tag();
+                    }
+                    match open_dynamic_config::<S>(config, latest_static.unique_service_id()) {
+                        Ok(Some(_)) => return Ok(false),
+                        Ok(None) => {}
+                        Err(ServiceDetailsError::VersionMismatch) => {
+                            fail!(from origin, with ServiceRemoveNodeError::VersionMismatch,
+                                "{} since the service version does not match.", msg);
+                        }
+                        Err(e) => {
+                            fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                                "{} due to an internal failure ({:?}).", msg, e);
+                        }
+                    }
                     warn!(from origin,
                         "Found corrupted service {service_hash}. Trying to remove it completely");
                     match unsafe { Self::__internal_remove_service(&static_config, config) } {
@@ -922,14 +1211,192 @@ pub mod internal {
             };
 
             if remove_service {
-                unsafe { Self::__internal_remove_service(&static_config, config)? };
-            } else if number_of_dead_node_notifications != 0 {
-                send_dead_node_signal::<S>(service_hash, config);
+                let same_service = confirm_same_service_for_removal(
+                    read_static_service_config::<S>(config, service_hash),
+                    static_config.unique_service_id(),
+                    &origin,
+                    msg,
+                )?;
+                if same_service {
+                    unsafe { Self::__internal_remove_service(&static_config, config)? };
+                }
+                drop(service_lock);
+            } else {
+                drop(service_lock);
+                if number_of_dead_node_notifications != 0 {
+                    send_dead_node_signal::<S>(service_hash, config);
+                }
             }
 
             remove_service_tag()
         }
     }
+}
+
+fn node_could_be_service_creator<S: Service>(
+    candidate: &UniqueNodeId,
+    service_id: UniqueServiceId,
+) -> bool {
+    use crate::unique_id_generator::{UniqueIdGenerator, UniqueIdGeneratorDetailsError};
+
+    let pid_matches = match (
+        S::UniqueId::pid(candidate.0),
+        S::UniqueId::pid(service_id.0),
+    ) {
+        (Ok(node_pid), Ok(svc_pid)) => node_pid == svc_pid,
+        (Err(UniqueIdGeneratorDetailsError::NotImplemented), _)
+        | (_, Err(UniqueIdGeneratorDetailsError::NotImplemented)) => true,
+    };
+    if !pid_matches {
+        return false;
+    }
+
+    match (
+        S::UniqueId::creation_time(candidate.0),
+        S::UniqueId::creation_time(service_id.0),
+    ) {
+        (Ok(node_time), Ok(svc_time)) => node_time.as_duration() <= svc_time.as_duration(),
+        (Err(UniqueIdGeneratorDetailsError::NotImplemented), _)
+        | (_, Err(UniqueIdGeneratorDetailsError::NotImplemented)) => true,
+    }
+}
+
+fn service_tag_config_for_node<S: Service>(
+    config: &config::Config,
+    node_id: &UniqueNodeId,
+) -> Option<<S::StaticStorage as NamedConceptMgmt>::Configuration> {
+    let mut node_dir = config.global.node_dir();
+    node_dir
+        .add_path_entry(&node_id.as_file_name().into())
+        .ok()?;
+
+    Some(
+        <<S::StaticStorage as NamedConceptMgmt>::Configuration>::default()
+            .prefix(&config.global.prefix)
+            .suffix(&config.global.node.service_tag_suffix)
+            .path_hint(&node_dir),
+    )
+}
+
+#[cfg(all(unix, feature = "std"))]
+fn unfinished_static_service_identity<S: Service>(
+    static_storage_config: &<S::StaticStorage as NamedConceptMgmt>::Configuration,
+    name: &FileName,
+) -> Option<(u64, u64)> {
+    use iceoryx2_bb_container::semantic_string::SemanticString;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let path = static_storage_config.path_for(name);
+    let meta = std::fs::symlink_metadata(OsStr::from_bytes(path.as_bytes())).ok()?;
+    if meta.file_type().is_file() && (meta.permissions().mode() & 0o777) == 0o600 {
+        Some((meta.dev(), meta.ino()))
+    } else {
+        None
+    }
+}
+
+fn has_possible_live_creator_tag<S: Service>(
+    config: &config::Config,
+    excluded_node_id: &UniqueNodeId,
+    service_hash: &ServiceHash,
+    service_id: Option<UniqueServiceId>,
+) -> bool {
+    use core::time::Duration;
+    use iceoryx2_bb_posix::clock::{Time, nanosleep};
+    use iceoryx2_cal::monitoring::{MonitoringBuilder, MonitoringMonitor, State};
+
+    let tag_file_name = static_config_name(service_hash);
+    let mut candidates: Vec<UniqueNodeId> = Vec::new();
+    let mut indeterminate = false;
+
+    let list_res = crate::node::Node::<S>::list(config, |node_state| {
+        let candidate_id = *node_state.node_id();
+        if candidate_id == *excluded_node_id {
+            return CallbackProgression::Continue;
+        }
+        if let Some(service_id) = service_id
+            && !node_could_be_service_creator::<S>(&candidate_id, service_id)
+        {
+            return CallbackProgression::Continue;
+        }
+
+        match node_state {
+            NodeState::Dead(_) => return CallbackProgression::Continue,
+            NodeState::Inaccessible(_) | NodeState::Undefined(_) => {
+                indeterminate = true;
+                return CallbackProgression::Stop;
+            }
+            NodeState::Alive(_) => {}
+        }
+
+        let Some(tag_cfg) = service_tag_config_for_node::<S>(config, &candidate_id) else {
+            indeterminate = true;
+            return CallbackProgression::Stop;
+        };
+
+        match <S::StaticStorage as NamedConceptMgmt>::does_exist_cfg(&tag_file_name, &tag_cfg) {
+            Ok(true) | Err(_) => {
+                candidates.push(candidate_id);
+                CallbackProgression::Continue
+            }
+            Ok(false) => CallbackProgression::Continue,
+        }
+    });
+
+    if indeterminate || list_res.is_err() {
+        return true;
+    }
+
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let max_wait = config.global.creation_timeout / 4;
+    let Ok(start) = Time::now() else {
+        return true;
+    };
+    let monitoring_config = crate::service::config_scheme::node_monitoring_config::<S>(config);
+
+    // A creator keeps its tag from before .service exists until the topic is finished,
+    // so a node whose tag is missing even once after .service was read can't be the creator.
+    while !candidates.is_empty() {
+        match start.elapsed() {
+            Ok(elapsed) if elapsed >= max_wait => break,
+            Err(_) => break,
+            Ok(_) => {}
+        }
+
+        let _ = nanosleep(Duration::from_millis(1));
+
+        candidates.retain(|candidate_id| {
+            if let Some(tag_cfg) = service_tag_config_for_node::<S>(config, candidate_id)
+                && matches!(
+                    <S::StaticStorage as NamedConceptMgmt>::does_exist_cfg(
+                        &tag_file_name,
+                        &tag_cfg
+                    ),
+                    Ok(false)
+                )
+            {
+                return false;
+            }
+
+            if let Ok(monitor) =
+                <S::Monitoring as Monitoring>::Builder::new(&candidate_id.as_file_name())
+                    .config(&monitoring_config)
+                    .monitor()
+                && matches!(monitor.state(), Ok(State::Dead) | Ok(State::DoesNotExist))
+            {
+                return false;
+            }
+
+            true
+        });
+    }
+
+    !candidates.is_empty()
 }
 
 /// Represents a service. Used to create or open new services with the
@@ -1212,10 +1679,27 @@ pub fn __internal_details<S: Service>(
     }))
 }
 
+#[allow(clippy::large_enum_variant)]
+enum StaticServiceConfigState {
+    Present(StaticConfig),
+    Missing,
+    Unfinished,
+}
+
 fn read_static_service_config<S: Service>(
     config: &config::Config,
     service_hash: &ServiceHash,
 ) -> Result<Option<StaticConfig>, ServiceDetailsError> {
+    match read_static_service_config_state::<S>(config, service_hash)? {
+        StaticServiceConfigState::Present(config) => Ok(Some(config)),
+        StaticServiceConfigState::Missing | StaticServiceConfigState::Unfinished => Ok(None),
+    }
+}
+
+fn read_static_service_config_state<S: Service>(
+    config: &config::Config,
+    service_hash: &ServiceHash,
+) -> Result<StaticServiceConfigState, ServiceDetailsError> {
     let msg = "Unable to acquire service details";
     let origin = "Service::details()";
     let static_storage_config = config_scheme::static_config_storage_config::<S>(config);
@@ -1228,8 +1712,10 @@ fn read_static_service_config<S: Service>(
     .open(Duration::ZERO)
     {
         Ok(reader) => reader,
-        Err(StaticStorageOpenError::DoesNotExist)
-        | Err(StaticStorageOpenError::InitializationNotYetFinalized) => return Ok(None),
+        Err(StaticStorageOpenError::DoesNotExist) => return Ok(StaticServiceConfigState::Missing),
+        Err(StaticStorageOpenError::InitializationNotYetFinalized) => {
+            return Ok(StaticServiceConfigState::Unfinished);
+        }
         Err(StaticStorageOpenError::Interrupt) => {
             fail!(from origin,
                   with ServiceDetailsError::Interrupt,
@@ -1285,7 +1771,7 @@ fn read_static_service_config<S: Service>(
             "{} since the service was created with iceoryx2 version {} but this process expects iceoryx2 version {}.", msg, service_config.iceoryx2_version(), PackageVersion::get());
     }
 
-    Ok(Some(service_config))
+    Ok(StaticServiceConfigState::Present(service_config))
 }
 
 type DynamicConfigStorage<S> = <S as Service>::DynamicStorage<DynamicConfig<<S as Service>::Bag>>;
@@ -1319,5 +1805,175 @@ fn open_dynamic_config<S: Service>(
                 fail!(from origin, with ServiceDetailsError::InternalError,
                     "{} due to an internal failure while opening the services dynamic config.", msg);
             }
+    }
+}
+
+fn confirm_same_service_for_removal(
+    recheck: Result<Option<StaticConfig>, ServiceDetailsError>,
+    expected_service_id: UniqueServiceId,
+    origin: &str,
+    msg: &str,
+) -> Result<bool, ServiceRemoveNodeError> {
+    match recheck {
+        Ok(Some(ref current)) => Ok(current.unique_service_id() == expected_service_id),
+        Ok(None) => Ok(false),
+        Err(ServiceDetailsError::Interrupt) => {
+            fail!(from origin, with ServiceRemoveNodeError::Interrupt,
+                "{msg} since an interrupt signal was raised while rechecking the static service config.");
+        }
+        Err(ServiceDetailsError::InsufficientPermissions) => {
+            fail!(from origin, with ServiceRemoveNodeError::InsufficientPermissions,
+                "{msg} due to insufficient permissions while rechecking the static service config.");
+        }
+        Err(ServiceDetailsError::VersionMismatch) => {
+            fail!(from origin, with ServiceRemoveNodeError::VersionMismatch,
+                "{msg} since the static service config version does not match.");
+        }
+        Err(e) => {
+            fail!(from origin, with ServiceRemoveNodeError::InternalError,
+                "{msg} since the static service config could not be rechecked. [{e:?}]");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ownership_recheck_tests {
+    use super::{
+        ServiceDetailsError, ServiceRemoveNodeError, StaticConfig, UniqueServiceId,
+        confirm_same_service_for_removal,
+    };
+    use crate::config::Config;
+    use crate::service::ipc;
+    use crate::service::service_name::ServiceName;
+
+    #[test]
+    fn ownership_recheck_propagates_read_errors_and_skips_missing_or_different_service() {
+        let name = ServiceName::new("recheck/ownership/test").unwrap();
+        let cfg = Config::default();
+        let mut s1 = StaticConfig::new_publish_subscribe::<ipc::Service>(&name, &cfg);
+        s1.unique_service_id =
+            UniqueServiceId::from_publish_subscribe_service::<ipc::Service>(&name, &cfg).unwrap();
+        let mut s2 = StaticConfig::new_publish_subscribe::<ipc::Service>(&name, &cfg);
+        s2.unique_service_id =
+            UniqueServiceId::from_publish_subscribe_service::<ipc::Service>(&name, &cfg).unwrap();
+
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Ok(Some(s1.clone())),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(Ok(Some(s2)), s1.unique_service_id(), "test", "msg"),
+            Ok(false)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(Ok(None), s1.unique_service_id(), "test", "msg"),
+            Ok(false)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::FailedToReadStaticServiceInfo),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::InternalError)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::InsufficientPermissions),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::InsufficientPermissions)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::VersionMismatch),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::VersionMismatch)
+        );
+        assert_eq!(
+            confirm_same_service_for_removal(
+                Err(ServiceDetailsError::Interrupt),
+                s1.unique_service_id(),
+                "test",
+                "msg"
+            ),
+            Err(ServiceRemoveNodeError::Interrupt)
+        );
+    }
+
+    #[cfg(all(unix, feature = "std"))]
+    #[test]
+    fn force_remove_absent_service_is_read_only_noop() {
+        use super::{MessagingPattern, Service, ServiceHash, internal};
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let pid = std::process::id();
+        let name = ServiceName::new("force_remove/absent/noop").unwrap();
+        let hash = ServiceHash::new::<<ipc::Service as Service>::ServiceNameHasher>(
+            &name,
+            MessagingPattern::PublishSubscribe,
+        );
+
+        // Case 1: non-existent root_path -> returns Ok(None) (Ok(false)) and creates nothing.
+        let missing_root = std::env::temp_dir().join(format!("iox2_force_rm_missing_{pid}"));
+        let _ = std::fs::remove_dir_all(&missing_root);
+        let mut cfg_missing = Config::default();
+        cfg_missing
+            .global
+            .set_root_path(&missing_root.to_str().unwrap().try_into().unwrap());
+        cfg_missing.global.prefix = format!("frm_{pid}_").as_str().try_into().unwrap();
+
+        let lock = internal::try_acquire_force_remove_lock::<ipc::Service>(
+            "test",
+            "msg",
+            &hash,
+            &cfg_missing,
+        )
+        .expect("absent service in missing root must succeed");
+        assert!(lock.is_none());
+        assert!(
+            !missing_root.exists(),
+            "force remove on absent service must not create missing root directory"
+        );
+
+        // Case 2: existing read-only services dir (0o500) -> returns Ok(None) and creates no files.
+        let ro_root = std::env::temp_dir().join(format!("iox2_force_rm_ro_{pid}"));
+        let _ = std::fs::remove_dir_all(&ro_root);
+        let ro_services = ro_root.join("services");
+        std::fs::create_dir_all(&ro_services).expect("create ro services");
+        std::fs::set_permissions(&ro_services, Permissions::from_mode(0o500)).expect("chmod 0500");
+
+        let mut cfg_ro = Config::default();
+        cfg_ro
+            .global
+            .set_root_path(&ro_root.to_str().unwrap().try_into().unwrap());
+        cfg_ro.global.prefix = format!("frr_{pid}_").as_str().try_into().unwrap();
+
+        let lock_ro =
+            internal::try_acquire_force_remove_lock::<ipc::Service>("test", "msg", &hash, &cfg_ro)
+                .expect("absent service in read-only services dir must succeed");
+        assert!(lock_ro.is_none());
+        assert_eq!(
+            std::fs::read_dir(&ro_services)
+                .expect("read ro_services")
+                .count(),
+            0,
+            "force remove on absent service must not create any lock files or directories"
+        );
+
+        let _ = std::fs::set_permissions(&ro_services, Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&ro_root);
     }
 }

@@ -166,7 +166,16 @@ impl core::fmt::Display for MonitoringStateError {
 impl core::error::Error for MonitoringStateError {}
 
 /// The token enables a process to be monitored by another process.
-pub trait MonitoringToken: NamedConcept + Abandonable {}
+pub trait MonitoringToken: NamedConcept + Abandonable {
+    /// Releases the monitoring lock without removing the underlying monitoring resources,
+    /// marking the monitored instance as dead so stale resources can be cleaned up later.
+    ///
+    /// Returns `true` when the monitoring resources were retained. The default implementation
+    /// does not support this, it drops the token normally and returns `false`.
+    fn relinquish(self) -> bool {
+        false
+    }
+}
 
 /// The cleaner owns the remains of a dead process and is the only one that is allowed to clean up
 /// those resources.
