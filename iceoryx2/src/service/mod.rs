@@ -258,6 +258,15 @@ pub(crate) mod naming_scheme;
 pub(crate) mod service_lock;
 
 #[doc(hidden)]
+#[cfg(all(unix, feature = "std"))]
+pub fn __internal_service_lock_path(
+    config: &crate::config::Config,
+    service_hash: &service_hash::ServiceHash,
+) -> Option<std::path::PathBuf> {
+    service_lock::service_lock_path(config, service_hash)
+}
+
+#[doc(hidden)]
 pub mod resource;
 
 use core::fmt::Debug;

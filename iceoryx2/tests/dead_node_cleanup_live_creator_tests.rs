@@ -92,7 +92,7 @@ static void check_open_create(const char *pathname, int flags) {
             fire_once("opener_pre_dynamic_open", pathname);
         } else if (strcmp(step, "closer_pre_lock") == 0 &&
                    atomic_load(&g_saw_service) != 0 &&
-                   strstr(pathname, "/.service_lock.") != NULL) {
+                   strstr(pathname, "/.sl.") != NULL) {
             fire_once("closer_pre_lock", pathname);
         }
         return;
@@ -480,7 +480,7 @@ impl TestEnv {
             let p = entry.path();
             if p.file_name()
                 .and_then(|s| s.to_str())
-                .map(|s| s.starts_with(".service_lock."))
+                .map(|s| s.starts_with(".sl."))
                 .unwrap_or(false)
             {
                 files.push(p);
@@ -496,7 +496,7 @@ impl TestEnv {
     ) -> PathBuf {
         let static_name = format!("{prefix}{}.service", hash.as_str());
         let hex = Self::sha256_hex(static_name.as_bytes());
-        root.join("services").join(format!(".service_lock.{hex}"))
+        root.join("services").join(format!(".sl.{}", &hex[..32]))
     }
 
     fn service_lock_path(&self) -> PathBuf {

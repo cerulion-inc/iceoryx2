@@ -1346,31 +1346,14 @@ pub mod service {
         );
 
         #[cfg(all(unix, feature = "std"))]
-        {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
+        if Sut::__internal_uses_filesystem_service_lock() {
             let cfg = test.context().config();
-            let mut lock_dir = *cfg.global.root_path();
-            if lock_dir
-                .add_path_entry(&cfg.global.service.directory)
-                .is_ok()
-            {
-                let services_dir = std::path::PathBuf::from(OsStr::from_bytes(lock_dir.as_bytes()));
-                let mut found_lock_file = false;
-                if let Ok(entries) = std::fs::read_dir(&services_dir) {
-                    for entry in entries.flatten() {
-                        if entry
-                            .file_name()
-                            .to_str()
-                            .map(|s| s.starts_with(".service_lock."))
-                            .unwrap_or(false)
-                        {
-                            found_lock_file = true;
-                        }
-                    }
-                }
-                assert_that!(found_lock_file, eq false);
-            }
+            let service_hash = iceoryx2::service::service_hash::ServiceHash::new::<
+                Sut::ServiceNameHasher,
+            >(&service_name, Factory::messaging_pattern());
+            let lock_path = iceoryx2::service::__internal_service_lock_path(cfg, &service_hash)
+                .expect("service lock path");
+            assert_that!(lock_path.exists(), eq false);
         }
 
         let create_sut = test.create(&node, &service_name, &AttributeSpecifier::new());

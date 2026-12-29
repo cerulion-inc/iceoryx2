@@ -15,10 +15,11 @@
 //!
 //! ## Lock-file location, permissions & lifecycle
 //!
-//! Lock files live directly in the service directory (`<service_dir>/.service_lock.<sha256_hex>`,
-//! 78 bytes, well under the 255-byte filesystem limit), where `<sha256_hex>` is the SHA-256
-//! digest of the raw static config file name (`<prefix><hash><static_suffix>`). Both the
-//! service directory and lock files are created through the same `iceoryx2-bb-posix` helpers
+//! Lock files live directly in the service directory (`<service_dir>/.sl.<32-hex>`,
+//! 36 bytes — always shorter than the >=40-byte static config filename so any directory that fits
+//! `FilePath` for static config also fits for the lock file), where `<32-hex>` is the 128-bit
+//! truncated SHA-256 digest of the static config file name (`<prefix><hash><static_suffix>`). Both
+//! the service directory and lock files are created through the same `iceoryx2-bb-posix` helpers
 //! (`Directory::create` and `FileBuilder::create`) and `Permission` constants from
 //! `iceoryx2_cal::static_storage::file` as the service's static config file, so
 //! `dev_permissions` is inherited automatically with no custom `chmod`/`fchmod` or extra
@@ -63,7 +64,8 @@ mod imp {
     use std::time::Instant;
 
     const MAX_IDENTITY_RETRIES: usize = 64;
-    const LOCK_FILE_PREFIX: &str = ".service_lock.";
+    const LOCK_FILE_PREFIX: &str = ".sl.";
+    const LOCK_FILE_HEX_LEN: usize = 32;
     const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
     #[cfg(all(
@@ -290,9 +292,9 @@ mod imp {
     }
 
     fn lock_file_name_from_hex(digest_hex: &[u8; 64]) -> Vec<u8> {
-        let mut name = Vec::with_capacity(LOCK_FILE_PREFIX.len() + 64);
+        let mut name = Vec::with_capacity(LOCK_FILE_PREFIX.len() + LOCK_FILE_HEX_LEN);
         name.extend_from_slice(LOCK_FILE_PREFIX.as_bytes());
-        name.extend_from_slice(digest_hex);
+        name.extend_from_slice(&digest_hex[..LOCK_FILE_HEX_LEN]);
         name
     }
 
@@ -302,50 +304,10 @@ mod imp {
         pub(super) service_path: PathBuf,
     }
 
-    #[cfg(target_os = "macos")]
-    fn is_case_insensitive_dir(dir: &Path) -> bool {
-        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-            return false;
-        };
-        let Some(parent) = dir.parent() else {
-            return false;
-        };
-        let flipped: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_lowercase() {
-                    c.to_ascii_uppercase()
-                } else if c.is_ascii_uppercase() {
-                    c.to_ascii_lowercase()
-                } else {
-                    c
-                }
-            })
-            .collect();
-        if flipped == name {
-            return false;
-        }
-        let Ok(orig_meta) = std::fs::metadata(dir) else {
-            return false;
-        };
-        let Ok(flipped_meta) = std::fs::metadata(parent.join(flipped)) else {
-            return false;
-        };
-        orig_meta.dev() == flipped_meta.dev() && orig_meta.ino() == flipped_meta.ino()
-    }
-
-    fn lock_key_bytes<'a>(_service_dir: &Path, static_name: &'a [u8]) -> Cow<'a, [u8]> {
-        #[cfg(target_os = "windows")]
+    fn lock_key_bytes(static_name: &[u8]) -> Cow<'_, [u8]> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             Cow::Owned(static_name.to_ascii_lowercase())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if is_case_insensitive_dir(_service_dir) {
-                Cow::Owned(static_name.to_ascii_lowercase())
-            } else {
-                Cow::Borrowed(static_name)
-            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -361,7 +323,7 @@ mod imp {
     ) -> Result<LockPaths, ServiceLockError> {
         let service_dir_path = path_buf_from_bytes(service_dir.as_bytes());
         let static_name = service_file_name_from_parts(prefix, hash_bytes, suffix);
-        let key_bytes = lock_key_bytes(&service_dir_path, &static_name);
+        let key_bytes = lock_key_bytes(&static_name);
         let digest_hex = sha256_hex(&key_bytes);
         let lock_name_bytes = lock_file_name_from_hex(&digest_hex);
         let lock_file_name =
@@ -375,6 +337,15 @@ mod imp {
             lock_path,
             service_path,
         })
+    }
+
+    pub(crate) fn service_lock_path(
+        config: &Config,
+        service_hash: &ServiceHash,
+    ) -> Option<PathBuf> {
+        lock_paths_for_config(config, service_hash)
+            .ok()
+            .map(|paths| paths.lock_path)
     }
 
     pub(super) fn lock_paths_for_config(
@@ -734,6 +705,8 @@ mod imp {
     }
 }
 
+#[cfg(all(unix, feature = "std"))]
+pub(crate) use imp::service_lock_path;
 pub(crate) use imp::{
     ServiceLockGuard, static_service_file_is_absent, try_reclaim_orphan_lock_for_service,
 };
@@ -784,7 +757,7 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_str()
-                    .map(|s| s.starts_with(".service_lock."))
+                    .map(|s| s.starts_with(".sl."))
                     .unwrap_or(false)
             })
             .count()
@@ -911,7 +884,7 @@ mod tests {
         assert_eq!(
             count_service_locks(&services_dir),
             0,
-            "expected 0 .service_lock.* files remaining after churn"
+            "expected 0 .sl.* files remaining after churn"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -985,7 +958,7 @@ mod tests {
                 .expect("build long lock paths");
 
         let lock_file_name_len = paths.lock_path.file_name().unwrap().len();
-        assert_eq!(lock_file_name_len, 78);
+        assert_eq!(lock_file_name_len, 36);
         assert!(lock_file_name_len < 255);
         assert_eq!(paths.lock_path.parent().unwrap(), services_dir.as_path());
 
@@ -1077,6 +1050,114 @@ mod tests {
         std::fs::remove_file(&paths.service_path).expect("remove .service");
         try_reclaim_orphan_lock_for_service::<ipc::Service>(&config, &hash);
         assert!(!paths.lock_path.exists(), "orphan lock must be reclaimed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_service_directory_near_filepath_limit_succeeds() {
+        let base = std::env::temp_dir().join(format!("iox2_long_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Build a root whose `<root>/services` path is 200 bytes long so that the default
+        // 53-byte static config filename (`iox2_<40-hex>.service`) reaches 254 bytes
+        // (right at FilePath's 255-byte limit) while the 36-byte `.sl.<32-hex>` lock name
+        // stays strictly shorter (237 bytes) and always fits.
+        let mut root = base.clone();
+        while root.join("services").to_str().unwrap().len() < 185 {
+            root = root.join("abcdefghij");
+        }
+        let services_len = root.join("services").to_str().unwrap().len();
+        let pad = 200usize.saturating_sub(services_len + 1);
+        if pad > 0 {
+            root = root.join("x".repeat(pad));
+        }
+        let services_dir = root.join("services");
+        assert_eq!(services_dir.to_str().unwrap().len(), 200);
+        std::fs::create_dir_all(&services_dir).expect("create long services dir");
+
+        let mut config = Config::default();
+        config
+            .global
+            .set_root_path(&root.to_str().unwrap().try_into().unwrap());
+
+        let name = ServiceName::new("service_lock/unit/long_dir").unwrap();
+        let hash = ServiceHash::new::<<ipc::Service as crate::service::Service>::ServiceNameHasher>(
+            &name,
+            MessagingPattern::PublishSubscribe,
+        );
+
+        let paths = super::imp::lock_paths_for_config(&config, &hash)
+            .expect("lock path must fit whenever static config path fits");
+        assert_eq!(paths.lock_path.file_name().unwrap().len(), 36);
+        assert!(
+            paths.lock_path.as_os_str().len() < paths.service_path.as_os_str().len(),
+            "lock path must be strictly shorter than static config path"
+        );
+
+        let guard = ServiceLockGuard::try_lock::<ipc::Service>(&config, &hash)
+            .expect("acquire lock in 200-byte service directory");
+        assert!(paths.lock_path.exists());
+        drop(guard);
+
+        try_reclaim_orphan_lock_for_service::<ipc::Service>(&config, &hash);
+        assert!(!paths.lock_path.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn numeric_symlink_alias_contends_on_same_lock() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = std::env::temp_dir().join(format!("iox2_alias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_services = root.join("services");
+        std::fs::create_dir_all(&real_services).expect("create services");
+        let numeric_alias = root.join("123");
+        symlink(&real_services, &numeric_alias).expect("symlink 123 -> services");
+
+        let mut cfg_real = Config::default();
+        cfg_real
+            .global
+            .set_root_path(&root.to_str().unwrap().try_into().unwrap());
+        cfg_real.global.prefix = "App_".try_into().unwrap();
+        cfg_real.global.service.directory = "services".try_into().unwrap();
+
+        let mut cfg_alias = cfg_real.clone();
+        cfg_alias.global.service.directory = "123".try_into().unwrap();
+
+        let name = ServiceName::new("service_lock/unit/numeric_alias").unwrap();
+        let hash = ServiceHash::new::<<ipc::Service as crate::service::Service>::ServiceNameHasher>(
+            &name,
+            MessagingPattern::PublishSubscribe,
+        );
+
+        let paths_real = super::imp::lock_paths_for_config(&cfg_real, &hash).expect("real paths");
+        let paths_alias =
+            super::imp::lock_paths_for_config(&cfg_alias, &hash).expect("alias paths");
+        assert_eq!(
+            paths_real.lock_path.file_name(),
+            paths_alias.lock_path.file_name(),
+            "directory and numeric symlink alias must derive the exact same lock filename"
+        );
+
+        let guard = ServiceLockGuard::try_lock::<ipc::Service>(&cfg_real, &hash)
+            .expect("acquire lock via real services dir");
+        assert_eq!(
+            ServiceLockGuard::try_lock::<ipc::Service>(&cfg_alias, &hash).err(),
+            Some(ServiceLockError::Busy),
+            "numeric symlink alias must contend on the same lock"
+        );
+        let real_meta = std::fs::metadata(&paths_real.lock_path).expect("real meta");
+        let alias_meta = std::fs::metadata(&paths_alias.lock_path).expect("alias meta");
+        assert_eq!(
+            (real_meta.dev(), real_meta.ino()),
+            (alias_meta.dev(), alias_meta.ino())
+        );
+
+        drop(guard);
+        try_reclaim_orphan_lock_for_service::<ipc::Service>(&cfg_alias, &hash);
+        assert!(!paths_real.lock_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

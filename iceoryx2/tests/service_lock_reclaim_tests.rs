@@ -139,7 +139,7 @@ impl ReclaimTestEnv {
 
     fn direct_lock_path(services_dir: &Path, static_name: &[u8]) -> PathBuf {
         let hex = Self::sha256_hex(static_name);
-        services_dir.join(format!(".service_lock.{hex}"))
+        services_dir.join(format!(".sl.{}", &hex[..32]))
     }
 
     fn write_orphan_lock(&self, static_name: &str) -> PathBuf {
@@ -159,7 +159,7 @@ impl ReclaimTestEnv {
             .filter(|p| {
                 p.file_name()
                     .and_then(|s| s.to_str())
-                    .map(|s| s.starts_with(".service_lock."))
+                    .map(|s| s.starts_with(".sl."))
                     .unwrap_or(false)
             })
             .collect()
@@ -997,4 +997,92 @@ fn process_local_dead_node_cleanup_does_not_touch_filesystem_root() {
     }
 
     let _ = fs::remove_file(&blocker_file);
+}
+
+#[test]
+fn long_service_directory_near_filepath_limit_creates_opens_and_reclaims() {
+    let root = std::env::temp_dir().join(format!("iox2_long_it_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create long root");
+
+    // Set `global.service.directory` so `<root>/<service.directory>` is 195 bytes long:
+    // the 50-byte static config filename (`p_<40-hex>.service`) reaches 246 bytes (<= 255),
+    // whereas the old 78-byte `.service_lock.<64-hex>` would have been 274 bytes (> 255) and
+    // failed. With `.sl.<32-hex>` (36 bytes) the lock path is 232 bytes and succeeds.
+    let root_len = root.to_str().unwrap().len();
+    let target_rel_len = 195usize.saturating_sub(root_len + 1);
+    let mut rel_service_dir = String::new();
+    while rel_service_dir.len() + 11 < target_rel_len {
+        if !rel_service_dir.is_empty() {
+            rel_service_dir.push('/');
+        }
+        rel_service_dir.push_str("abcdefghij");
+    }
+    let remaining = target_rel_len.saturating_sub(rel_service_dir.len() + 1);
+    if !rel_service_dir.is_empty() {
+        rel_service_dir.push('/');
+    }
+    rel_service_dir.push_str(&"s".repeat(remaining));
+    let services_dir = root.join(&rel_service_dir);
+    assert_eq!(services_dir.to_str().unwrap().len(), 195);
+    fs::create_dir_all(&services_dir).expect("create long services dir");
+
+    let mut config = Config::default();
+    config
+        .global
+        .set_root_path(&root.to_str().unwrap().try_into().unwrap());
+    config.global.service.directory = rel_service_dir.as_str().try_into().unwrap();
+    config.global.prefix = "p_".try_into().unwrap();
+
+    let node = NodeBuilder::new()
+        .config(&config)
+        .create::<ipc::Service>()
+        .expect("create node with long service_dir");
+
+    let svc_name: ServiceName = "reclaim/long_dir/svc".try_into().unwrap();
+    let hash = ServiceHash::new::<<ipc::Service as iceoryx2::service::Service>::ServiceNameHasher>(
+        &svc_name,
+        MessagingPattern::PublishSubscribe,
+    );
+    let static_name = format!("p_{}.service", hash.as_str());
+    let lock_path = ReclaimTestEnv::direct_lock_path(&services_dir, static_name.as_bytes());
+    assert!(
+        lock_path.to_str().unwrap().len() < services_dir.join(&static_name).to_str().unwrap().len(),
+        "lock path must be shorter than static config path"
+    );
+
+    let svc = node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .create()
+        .expect("create service in 195-byte service_dir");
+    assert!(lock_path.exists());
+
+    let opened = node
+        .service_builder(&svc_name)
+        .publish_subscribe::<u64>()
+        .open()
+        .expect("open service in 195-byte service_dir");
+    drop(opened);
+    drop(svc);
+    assert!(
+        !lock_path.exists(),
+        "lock file must be unlinked on last-owner drop"
+    );
+
+    // Verify on-open orphan reclaim also works in the long directory.
+    fs::write(&lock_path, b"").expect("seed orphan lock");
+    assert!(
+        node.service_builder(&svc_name)
+            .publish_subscribe::<u64>()
+            .open()
+            .is_err()
+    );
+    assert!(
+        !lock_path.exists(),
+        "orphan lock in long service_dir must be reclaimed on open"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&root);
 }
