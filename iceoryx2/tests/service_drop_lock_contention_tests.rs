@@ -114,6 +114,34 @@ impl TempRoot {
         out.sort();
         out
     }
+
+    fn find_service_lock_files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| {
+                            s.starts_with(".sl.")
+                                && s.len() == 36
+                                && s[4..].bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        .unwrap_or(false)
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 impl Drop for TempRoot {
@@ -146,8 +174,8 @@ fn service_drop_lock_timeout_preserves_live_creator_service_file() {
     assert_eq!(svc_files.len(), 1, "expected 1 .service file");
     let svc_path = svc_files[0].clone();
 
-    let lock_files = env.find_files_with_suffix(".service_lock");
-    assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
+    let lock_files = env.find_service_lock_files();
+    assert_eq!(lock_files.len(), 1, "expected 1 .sl.<32-hex> lock file");
     let lock_path = lock_files[0].clone();
 
     assert_eq!(
@@ -272,8 +300,8 @@ fn service_drop_lock_timeout_with_original_service_file_cleans_up_on_node_drop()
         .create()
         .expect("create service");
 
-    let lock_files = env.find_files_with_suffix(".service_lock");
-    assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
+    let lock_files = env.find_service_lock_files();
+    assert_eq!(lock_files.len(), 1, "expected 1 .sl.<32-hex> lock file");
     let lock_path = lock_files[0].clone();
 
     let lock_acquired = Signal::new();
@@ -353,8 +381,8 @@ fn service_drop_lock_timeout_across_node_drop_preserves_node_record() {
         .create()
         .expect("create service");
 
-    let lock_files = env.find_files_with_suffix(".service_lock");
-    assert_eq!(lock_files.len(), 1, "expected 1 .service_lock file");
+    let lock_files = env.find_service_lock_files();
+    assert_eq!(lock_files.len(), 1, "expected 1 .sl.<32-hex> lock file");
     let lock_path = lock_files[0].clone();
 
     let lock_acquired = Signal::new();
@@ -455,11 +483,11 @@ fn service_drop_waiting_on_lock_does_not_block_other_service_creation_on_same_no
         .create()
         .expect("create svc1");
 
-    let lock_files = env.find_files_with_suffix(".service_lock");
+    let lock_files = env.find_service_lock_files();
     assert_eq!(
         lock_files.len(),
         1,
-        "expected 1 .service_lock file for svc1"
+        "expected 1 .sl.<32-hex> lock file for svc1"
     );
     let lock1_path = lock_files[0].clone();
 

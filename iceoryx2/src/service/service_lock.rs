@@ -811,9 +811,11 @@ mod tests {
             MessagingPattern::PublishSubscribe,
         );
 
-        const THREADS: usize = 6;
-        const ITERS: usize = 80;
+        const THREADS: usize = 8;
+        const ITERS: usize = 250;
         let barrier = Arc::new(Barrier::new(THREADS));
+        let active_holders = Arc::new(AtomicUsize::new(0));
+        let overlap_detected = Arc::new(AtomicUsize::new(0));
         let internal_errors = Arc::new(AtomicUsize::new(0));
         let permission_errors = Arc::new(AtomicUsize::new(0));
         let acquired = Arc::new(AtomicUsize::new(0));
@@ -821,6 +823,8 @@ mod tests {
         let mut handles = Vec::with_capacity(THREADS);
         for tid in 0..THREADS {
             let barrier = Arc::clone(&barrier);
+            let active_holders = Arc::clone(&active_holders);
+            let overlap_detected = Arc::clone(&overlap_detected);
             let internal_errors = Arc::clone(&internal_errors);
             let permission_errors = Arc::clone(&permission_errors);
             let acquired = Arc::clone(&acquired);
@@ -828,32 +832,38 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 for iter in 0..ITERS {
-                    let res = if (tid + iter).is_multiple_of(3) {
+                    let res = if (tid + iter).is_multiple_of(2) {
                         ServiceLockGuard::try_lock::<ipc::Service>(&config, &hash)
                     } else {
                         ServiceLockGuard::try_lock_with_timeout::<ipc::Service>(
                             &config,
                             &hash,
-                            Duration::from_millis(50),
+                            Duration::from_secs(2),
                         )
                     };
                     match res {
                         Ok(mut guard) => {
+                            let prev = active_holders.fetch_add(1, Ordering::SeqCst);
+                            if prev != 0 {
+                                overlap_detected.fetch_add(1, Ordering::SeqCst);
+                            }
                             acquired.fetch_add(1, Ordering::Relaxed);
-                            if (tid + iter).is_multiple_of(2) {
-                                guard.arm_unlink_if_no_service();
+                            // Hold briefly to widen any split-inode window.
+                            std::thread::yield_now();
+                            let after = active_holders.fetch_sub(1, Ordering::SeqCst);
+                            if after != 1 {
+                                overlap_detected.fetch_add(1, Ordering::SeqCst);
                             }
-                            if (tid + iter).is_multiple_of(5) {
-                                std::thread::yield_now();
-                            }
+                            // Unlink while held on drop (no .service file exists).
+                            guard.arm_unlink_if_no_service();
                             drop(guard);
                         }
                         Err(ServiceLockError::Busy) => {}
                         Err(ServiceLockError::InternalError) => {
-                            internal_errors.fetch_add(1, Ordering::Relaxed);
+                            internal_errors.fetch_add(1, Ordering::SeqCst);
                         }
                         Err(ServiceLockError::InsufficientPermissions) => {
-                            permission_errors.fetch_add(1, Ordering::Relaxed);
+                            permission_errors.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                     if iter.is_multiple_of(13) {
@@ -867,9 +877,21 @@ mod tests {
             h.join().expect("worker thread panicked");
         }
 
-        assert_eq!(internal_errors.load(Ordering::Relaxed), 0);
-        assert_eq!(permission_errors.load(Ordering::Relaxed), 0);
-        assert!(acquired.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            overlap_detected.load(Ordering::SeqCst),
+            0,
+            "lock split across two inodes: two threads held the lock concurrently"
+        );
+        assert_eq!(
+            internal_errors.load(Ordering::SeqCst),
+            0,
+            "lock acquisition returned InternalError under concurrent unlink churn"
+        );
+        assert_eq!(permission_errors.load(Ordering::SeqCst), 0);
+        assert!(
+            acquired.load(Ordering::Relaxed) >= THREADS * (ITERS / 4),
+            "expected substantial successful acquisitions"
+        );
 
         let mut final_guard = ServiceLockGuard::try_lock_with_timeout::<ipc::Service>(
             &config,
