@@ -222,7 +222,7 @@ impl<T: Send + Sync + Debug + ZeroCopySend> Builder<'_, T> {
                                     "{} since the AdaptiveWait could not be initialized.", msg);
 
         let mut elapsed_time = Duration::ZERO;
-        let shm = loop {
+        let mut shm = loop {
             match SharedMemoryBuilder::new(&full_name).open_existing(access_mode) {
                 Ok(v) => {
                     let permissions = match v.permission() {
@@ -300,6 +300,8 @@ impl<T: Send + Sync + Debug + ZeroCopySend> Builder<'_, T> {
                                     with DynamicStorageOpenError::InternalError,
                                     "{} since the adaptive wait call failed.", msg);
         }
+
+        shm.close_file_descriptor();
 
         Ok(Storage {
             shm,
@@ -393,6 +395,8 @@ impl<T: Send + Sync + Debug + ZeroCopySend> Builder<'_, T> {
                 "{} since the final permissions could not be applied to the underlying shared memory ({:?}).",
                 msg, e);
         }
+
+        shm.close_file_descriptor();
 
         Ok(Storage {
             shm,

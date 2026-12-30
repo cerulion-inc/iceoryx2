@@ -434,7 +434,11 @@ impl Abandonable for SharedMemory {
 impl Drop for SharedMemory {
     fn drop(&mut self) {
         if self.has_ownership() {
-            let set_permission_result = self.set_permission(Permission::OWNER_READ_WRITE);
+            let set_permission_result = if self.memory_mapping.file_descriptor().is_some() {
+                self.set_permission(Permission::OWNER_READ_WRITE)
+            } else {
+                Ok(())
+            };
 
             match Self::remove(&self.name) {
                 Ok(_) => {}
@@ -470,6 +474,11 @@ impl SharedMemory {
     /// Returns the mapping offset used when the shared memory object was mapped into process space
     pub fn mapping_offset(&self) -> isize {
         self.mapping_offset
+    }
+
+    /// Closes the underlying file descriptor while keeping the shared memory mapped.
+    pub fn close_file_descriptor(&mut self) {
+        self.memory_mapping.close_file_descriptor();
     }
 
     /// Returns if the posix implementation supports persistent shared memory, meaning that when every

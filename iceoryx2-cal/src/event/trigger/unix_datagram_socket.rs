@@ -26,6 +26,10 @@ use core::ptr::NonNull;
 use iceoryx2_bb_elementary_traits::testing::abandonable::Abandonable;
 #[cfg(not(target_os = "android"))]
 use iceoryx2_bb_posix::file::{File, FileRemoveError};
+#[cfg(unix)]
+use iceoryx2_bb_posix::unix_datagram_socket::SharedUnixDatagramSender;
+#[cfg(not(unix))]
+use iceoryx2_bb_posix::unix_datagram_socket::{UnixDatagramSender, UnixDatagramSenderBuilder};
 use iceoryx2_bb_posix::{
     directory::*,
     file::CreationMode,
@@ -34,8 +38,7 @@ use iceoryx2_bb_posix::{
     permission::Permission,
     unix_datagram_socket::{
         UnixDatagramReceiveError, UnixDatagramReceiver, UnixDatagramReceiverBuilder,
-        UnixDatagramReceiverCreationError, UnixDatagramSendError, UnixDatagramSender,
-        UnixDatagramSenderBuilder, UnixDatagramSenderCreationError,
+        UnixDatagramReceiverCreationError, UnixDatagramSendError, UnixDatagramSenderCreationError,
     },
 };
 use iceoryx2_bb_system_types::file_name::FileName;
@@ -60,6 +63,9 @@ const DIR_PERMISSIONS: Permission = Permission::ALL;
 
 #[derive(Debug)]
 pub struct UnixDatagramHandle<E: EventState, Storage: DynamicStorage<State<E, ()>>> {
+    #[cfg(unix)]
+    sender: SharedUnixDatagramSender,
+    #[cfg(not(unix))]
     sender: UnixDatagramSender,
     _data_1: PhantomData<E>,
     _data_2: PhantomData<Storage>,
@@ -83,6 +89,9 @@ impl<E: EventState, Storage: DynamicStorage<State<E, ()>>> Abandonable
 {
     unsafe fn abandon_in_place(mut this: NonNull<Self>) {
         let this = unsafe { this.as_mut() };
+        #[cfg(unix)]
+        unsafe { SharedUnixDatagramSender::abandon_in_place(NonNull::from_mut(&mut this.sender)) };
+        #[cfg(not(unix))]
         unsafe { UnixDatagramSender::abandon_in_place(NonNull::from_mut(&mut this.sender)) };
     }
 }
@@ -131,7 +140,11 @@ impl<E: EventState, Storage: DynamicStorage<State<E, ()>>> HandlerInterface<E, (
         let origin = "UnixDatagramHandler::open()";
         let msg = "Unable to connect to unix datagram socket";
         let full_path = config.path_for(name);
-        let sender = match UnixDatagramSenderBuilder::new(&full_path).create() {
+        #[cfg(unix)]
+        let sender_res = SharedUnixDatagramSender::open(&full_path);
+        #[cfg(not(unix))]
+        let sender_res = UnixDatagramSenderBuilder::new(&full_path).create();
+        let sender = match sender_res {
             Ok(v) => v,
             Err(UnixDatagramSenderCreationError::Interrupt) => {
                 fail!(from origin, with NotifierOpenError::Interrupt,
